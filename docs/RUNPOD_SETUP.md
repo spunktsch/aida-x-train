@@ -2,17 +2,26 @@
 
 This guide covers building and deploying the `aida-x-train` RunPod Serverless GPU worker defined in [PRD-01](https://github.com/spunktsch/aida-x-train/blob/feat/prds-runpod-ecosystem/docs/PRD-01-runpod-training-pipeline.md).
 
-## 1. Build & Push Container
+## 1. Container Image (GHCR — No Docker Hub Required)
+
+The GitHub Actions workflow `.github/workflows/runpod-ghcr.yml` automatically builds `Dockerfile.runpod` and publishes it to GitHub Container Registry using `GITHUB_TOKEN` (no extra secrets required):
+
+- `ghcr.io/spunktsch/aida-x-train-runpod:feat-runpod-training-pipeline` (feature branch)
+- `ghcr.io/spunktsch/aida-x-train-runpod:latest` (after merging to `main`)
+
+*(Optional: make the package public under **GitHub → Packages → aida-x-train-runpod → Package settings** so RunPod can pull it without registry credentials.)*
+
+If you prefer building and pushing manually:
 
 ```bash
-docker build -f Dockerfile.runpod -t <dockerhub-user>/aida-x-train-runpod:v1 .
-docker push <dockerhub-user>/aida-x-train-runpod:v1
+docker build -f Dockerfile.runpod -t <registry-user>/aida-x-train-runpod:v1 .
+docker push <registry-user>/aida-x-train-runpod:v1
 ```
 
 ## 2. Create Serverless Endpoint in RunPod
 
 1. Open **RunPod Console → Serverless → New Endpoint**.
-2. Set **Container Image** to `<dockerhub-user>/aida-x-train-runpod:v1`.
+2. Set **Container Image** to `ghcr.io/spunktsch/aida-x-train-runpod:latest` (or the branch tag).
 3. Choose GPU class:
    - **16 GB VRAM** (lowest cost for snapshot LSTM/GRU models)
    - **24 GB VRAM** (recommended for WaveNet / parametric models)
