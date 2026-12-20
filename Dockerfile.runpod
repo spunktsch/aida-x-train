@@ -1,0 +1,26 @@
+# RunPod Serverless GPU worker for AidaDSP/aida-x-train
+# CUDA 12.4 supports modern RunPod GPUs (RTX 4090, L4, A40, RTX 6000 Ada).
+# For RTX PRO 6000 (Blackwell), switch to a PyTorch CUDA 12.8+ base image.
+FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+WORKDIR /app
+
+ENV PYTHONUNBUFFERED=1 \
+    AIDAX_APP_ROOT=/app
+
+# numpy<2 required for librosa==0.10.0 compatibility
+RUN pip3 --no-cache-dir install \
+    "numpy<2" \
+    librosa==0.10.0 \
+    auraloss==0.4.0 \
+    tensorboard==2.11.0 \
+    soundfile==0.12.1 \
+    safetensors==0.4.5 \
+    requests \
+    runpod
+
+COPY core/ ./core/
+COPY configs/ ./configs/
+COPY dataset/csv/ ./dataset/csv/
+COPY handler.py ./handler.py
+
+CMD ["python3", "-u", "/app/handler.py"]
