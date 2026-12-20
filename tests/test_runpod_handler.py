@@ -122,7 +122,7 @@ class TestHandlerExecution:
             if args[0] == "export":
                 (exp_dir / "artifacts").mkdir(parents=True, exist_ok=True)
                 (exp_dir / "artifacts" / "model.aidax").write_text(json.dumps(fake_model))
-                (exp_dir / "state.json").write_text(json.dumps({"evaluate": fake_metrics}))
+                (exp_dir / "state.json").write_text(json.dumps({"phases": {"evaluate": fake_metrics}}))
             return "ok"
 
         with (
@@ -164,7 +164,7 @@ class TestHandlerExecution:
             if args[0] == "export":
                 (exp_dir / "artifacts").mkdir(parents=True, exist_ok=True)
                 (exp_dir / "artifacts" / "model.aidax").write_text(json.dumps(fake_model))
-                (exp_dir / "state.json").write_text(json.dumps({"evaluate": {"esr": 0.01}}))
+                (exp_dir / "state.json").write_text(json.dumps({"phases": {"evaluate": {"esr": 0.01}}}))
             return "ok"
 
         with (

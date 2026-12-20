@@ -272,7 +272,11 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
             if state_path.is_file():
                 with open(state_path, "r", encoding="utf-8") as f:
                     state = json.load(f)
-                metrics = state.get("evaluate", {})
+                phases_state = state.get("phases") if isinstance(state, dict) else None
+                if isinstance(phases_state, dict):
+                    metrics = phases_state.get("evaluate", {})
+                elif isinstance(state, dict):
+                    metrics = state.get("evaluate", {})
 
             result: Dict[str, Any] = {
                 "status": "completed",

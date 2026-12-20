@@ -7,12 +7,14 @@ WORKDIR /app
 ENV PYTHONUNBUFFERED=1 \
     AIDAX_APP_ROOT=/app
 
-# numpy<2 required for librosa==0.10.0 compatibility
+# numpy<2 required for librosa==0.10.0 compatibility.
+# tensorboard is unpinned (>=2.19) to avoid a protobuf<4 conflict with
+# runpod -> fastapi[all] -> opentelemetry-proto (protobuf>=5).
 RUN pip3 --no-cache-dir install \
     "numpy<2" \
     librosa==0.10.0 \
     auraloss==0.4.0 \
-    tensorboard==2.11.0 \
+    "tensorboard>=2.19" \
     soundfile==0.12.1 \
     safetensors==0.4.5 \
     requests \
