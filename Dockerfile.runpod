@@ -5,7 +5,8 @@ FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
 WORKDIR /app
 
 ENV PYTHONUNBUFFERED=1 \
-    AIDAX_APP_ROOT=/app
+    AIDAX_APP_ROOT=/app \
+    AIDAX_EXCITATION_DIR=/app/dataset/excitations
 
 # numpy<2 required for librosa==0.10.0 compatibility.
 # tensorboard is unpinned (>=2.19) to avoid a protobuf<4 conflict with
@@ -19,6 +20,15 @@ RUN pip3 --no-cache-dir install \
     safetensors==0.4.5 \
     requests \
     runpod
+
+RUN mkdir -p /app/dataset/excitations
+
+# Optional build-time excitation cache bake-in (no-op when empty so GHCR CI
+# builds stay fast and self-contained).
+ARG AIDAX_EXCITATION_BASE_URL=""
+RUN if [ -n "$AIDAX_EXCITATION_BASE_URL" ]; then \
+      python3 -c 'import os, urllib.request, pathlib; base=os.environ["AIDAX_EXCITATION_BASE_URL"].rstrip("/"); out=pathlib.Path(os.environ["AIDAX_EXCITATION_DIR"]); [urllib.request.urlretrieve(f"{base}/{f}", out/f) for f in ("aidax_reference.wav", "nam_v1_1_1.wav", "nam_v2_0_0.wav", "nam_v3_0_0.wav", "sha256sums.json")]'; \
+    fi
 
 COPY core/ ./core/
 COPY configs/ ./configs/
