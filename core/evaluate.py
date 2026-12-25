@@ -144,11 +144,24 @@ def run(
 
     # Handle custom input/target/csv or fall back to experiment split
     if custom_input and custom_target:
-        from .dataset.prepare import _load_audio, align
+        from .dataset.prepare import _alignment_regions_from_csv, _load_audio, align
         LOGGER.info("Evaluating custom audio pair: %s vs %s", Path(custom_input).name, Path(custom_target).name)
-        inp_sig, _ = _load_audio(Path(custom_input), samplerate)
+        inp_sig, orig_rate = _load_audio(Path(custom_input), samplerate)
         tgt_sig, _ = _load_audio(Path(custom_target), samplerate)
-        tgt_sig = align(inp_sig, tgt_sig, samplerate)
+        blip_region = None
+        noise_region = None
+        eval_csv = csv_path or config.params.csv
+        if eval_csv and Path(eval_csv).is_file():
+            blip_region, noise_region = _alignment_regions_from_csv(
+                Path(eval_csv), samplerate, orig_rate
+            )
+        tgt_sig = align(
+            inp_sig,
+            tgt_sig,
+            samplerate,
+            blip_region=blip_region,
+            noise_region=noise_region,
+        )
         min_len = min(len(inp_sig), len(tgt_sig))
         inp_sig, tgt_sig = inp_sig[:min_len], tgt_sig[:min_len]
 
