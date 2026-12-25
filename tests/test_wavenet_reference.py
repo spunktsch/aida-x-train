@@ -114,6 +114,9 @@ def build_matching_pair(seed=0x5EED):
 
 def test_matches_reference_implementation():
     """The PyTorch output must equal the reference implementation's."""
+    import pytest
+
+    pytest.importorskip("wavenet", reason="RTNeural/python not on PYTHONPATH")
     ref_model, torch_model = build_matching_pair()
 
     rng = np.random.default_rng(1234)

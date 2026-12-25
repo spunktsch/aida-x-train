@@ -311,7 +311,7 @@ def run(
         raise ExportError(f"no best checkpoint found at {ckpt_path}")
 
     LOGGER.info("Loading checkpoint: %s", ckpt_path)
-    ckpt  = torch.load(ckpt_path, map_location="cpu")
+    ckpt  = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     state = ckpt["model"]
 
     arch = str(mc.get("model") or mc.get("architecture") or "").lower()
