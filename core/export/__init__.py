@@ -55,8 +55,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
@@ -80,6 +81,14 @@ def _to_list(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {k: _to_list(v) for k, v in obj.items()}
     return obj
+
+
+def _finite_float(value: Any) -> Optional[float]:
+    """Return a finite Python float, rejecting bools, non-numbers, and NaN/Inf."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if math.isfinite(val) else None
 
 
 # ---------------------------------------------------------------------------
@@ -327,21 +336,74 @@ def run(
     else:
         raise ExportError(f"no export path for architecture {arch!r}")
 
+    # Authoritative numeric samplerate at both top-level and metadata (never stringified).
+    samplerate = int(manifest.get("samplerate", config.samplerate))
+    model_dict["samplerate"] = samplerate
+
     # Propagate experiment metadata to top-level model dictionary.
     # Model license is distinct from training source code license (MIT).
     # Default model license to Non-Commercial (CC BY-NC 4.0) unless overridden.
     meta = dict(config.metadata) if config.metadata else {}
-    if "license" not in meta:
+    raw_license = meta.get("license")
+    if not isinstance(raw_license, str) or not raw_license.strip():
         meta["license"] = "CC BY-NC 4.0"
-    model_dict["metadata"] = meta
+    meta["samplerate"] = samplerate
+
+    # Ordered conditioning parameter names matching manifest tensor channel order.
+    manifest_param_names = manifest.get("param_names")
+    if isinstance(manifest_param_names, list) and all(
+        isinstance(name, str) for name in manifest_param_names
+    ):
+        param_names = list(manifest_param_names)
+    else:
+        param_names = list(config.params.param_names)
+    meta["param_names"] = param_names
+
+    # Calibration levels (dBu): keep only finite numeric values.
+    for cal_key in ("input_level_dbu", "output_level_dbu"):
+        if cal_key in meta:
+            val = _finite_float(meta[cal_key])
+            if val is not None:
+                meta[cal_key] = val
+            else:
+                meta.pop(cal_key, None)
+
+    # Evaluation quality metrics (esr, snr_db) from experiment state, finite only.
+    eval_state: Dict[str, Any] = {}
+    try:
+        state_doc = experiment.state()
+        phases = state_doc.get("phases") if isinstance(state_doc, dict) else None
+        if isinstance(phases, dict) and isinstance(phases.get("evaluate"), dict):
+            eval_state = phases["evaluate"]
+    except Exception:
+        eval_state = {}
+
+    for metric_key in ("esr", "snr_db"):
+        raw_val = (
+            eval_state[metric_key]
+            if metric_key in eval_state
+            else meta.get(metric_key)
+        )
+        val = _finite_float(raw_val)
+        if val is not None:
+            meta[metric_key] = val
+        else:
+            meta.pop(metric_key, None)
 
     # Playback trims, in dB, read by AIDA-X and aidadsp-lv2 from the top level
     # of the file. They exist to balance the loudness of models within a
     # library; they are not the amplifier's gain, which the network reproduces
     # by itself. Set them in the config's metadata block.
     for key in ("in_gain", "out_gain"):
-        if key in config.metadata:
-            model_dict[key] = float(config.metadata[key])
+        if key in meta:
+            val = _finite_float(meta[key])
+            if val is not None:
+                meta[key] = val
+                model_dict[key] = val
+            else:
+                meta.pop(key, None)
+
+    model_dict["metadata"] = meta
 
     model_dict = _to_list(model_dict)
 
@@ -349,7 +411,7 @@ def run(
     artifact_dir.mkdir(parents=True, exist_ok=True)
     out_path = artifact_dir / "model.aidax"
     with open(out_path, "w") as f:
-        json.dump(model_dict, f, indent=4)
+        json.dump(model_dict, f, indent=4, allow_nan=False)
     LOGGER.info("Exported model to %s", out_path)
 
     return {"artifact": str(out_path)}
