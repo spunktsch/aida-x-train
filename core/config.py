@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -23,6 +24,7 @@ from typing import Any, Dict, List, Optional
 CONFIG_VERSION = 1
 
 DEFAULT_SAMPLERATE = 48000
+MAX_PARAM_COUNT = 2
 
 
 class ConfigError(ValueError):
@@ -147,8 +149,32 @@ class ParamsConfig:
     # When True, dataset is delivered pre-split (e.g. from Edge Impulse);
     # params.datasets is intentionally empty and validation is skipped.
     ei_mode: bool = False
+    # Optional explicit conditioning parameter order (0..=2 names). When set,
+    # channel order follows this list rather than alphabetical sorting.
+    explicit_param_names: Optional[List[str]] = None
 
     def validate(self) -> None:
+        if self.explicit_param_names is not None:
+            if not isinstance(self.explicit_param_names, list):
+                raise ConfigError("params.param_names must be a list of strings")
+            for idx, name in enumerate(self.explicit_param_names):
+                if not isinstance(name, str) or not name.strip():
+                    raise ConfigError(
+                        f"params.param_names[{idx}] must be a non-empty string, got {name!r}"
+                    )
+            if len(set(self.explicit_param_names)) != len(self.explicit_param_names):
+                raise ConfigError("params.param_names must not contain duplicate names")
+            if len(self.explicit_param_names) > MAX_PARAM_COUNT:
+                raise ConfigError(
+                    f"params.param_names supports at most {MAX_PARAM_COUNT} parameters, "
+                    f"got {len(self.explicit_param_names)}"
+                )
+            if len(self.explicit_param_names) != self.n:
+                raise ConfigError(
+                    f"params.param_names has {len(self.explicit_param_names)} name(s) "
+                    f"but params.n is {self.n}"
+                )
+
         # In EI mode the dataset is delivered pre-split as numpy arrays;
         # params.datasets is intentionally empty and validation is skipped.
         if getattr(self, "ei_mode", False):
@@ -172,8 +198,19 @@ class ParamsConfig:
                 + ", ".join(sorted({str(n) for n in names}))
             )
 
+        if self.explicit_param_names is not None:
+            declared = set(self.explicit_param_names)
+            actual = set(self.datasets[0].params)
+            if declared != actual:
+                raise ConfigError(
+                    "params.param_names must match dataset parameter keys: "
+                    f"declared {sorted(declared)}, got {sorted(actual)}"
+                )
+
     @property
     def param_names(self) -> List[str]:
+        if self.explicit_param_names is not None:
+            return list(self.explicit_param_names)
         if not self.datasets:
             return []
         return sorted(self.datasets[0].params)
@@ -204,14 +241,17 @@ class ExperimentConfig:
         self.training.validate()
 
     def to_dict(self) -> Dict[str, Any]:
+        params_dict: Dict[str, Any] = {
+            "n": self.params.n,
+            "datasets": [asdict(e) for e in self.params.datasets],
+            "csv": self.params.csv,
+        }
+        if self.params.explicit_param_names is not None:
+            params_dict["param_names"] = list(self.params.explicit_param_names)
         return {
             "version": self.version,
             "model_config": copy.deepcopy(self.model),
-            "params": {
-                "n": self.params.n,
-                "datasets": [asdict(e) for e in self.params.datasets],
-                "csv": self.params.csv,
-            },
+            "params": params_dict,
             "training": asdict(self.training),
             "metadata": copy.deepcopy(self.metadata),
         }
@@ -235,9 +275,13 @@ def _parse_dataset_entry(raw: Dict[str, Any], index: int) -> DatasetEntry:
         params = {k: v for k, v in raw.items() if k not in ("input", "target")}
 
     for key, value in params.items():
-        if not isinstance(value, (int, float)):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
             raise ConfigError(
-                f"params.datasets[{index}].{key} must be a number, got {value!r}"
+                f"params.datasets[{index}].{key} must be a finite number, got {value!r}"
             )
 
     return DatasetEntry(input=raw["input"], target=raw["target"], params=params)
@@ -268,6 +312,7 @@ def load(path: Path, overrides: Optional[Dict[str, Any]] = None) -> ExperimentCo
         ],
         csv=raw_params.get("csv"),
         ei_mode=bool(raw_params.get("ei_mode", False)),
+        explicit_param_names=raw_params.get("param_names"),
     )
 
     known = {f for f in TrainingConfig.__dataclass_fields__}

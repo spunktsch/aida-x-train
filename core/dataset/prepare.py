@@ -63,19 +63,66 @@ def _load_audio(path: Path, samplerate: int) -> Tuple[np.ndarray, int]:
     return data.astype(np.float32), int(rate)
 
 
-def find_blip(signal: np.ndarray, samplerate: int = 48000) -> int:
-    """Finds the alignment transient at the start of a recording.
+def find_blip(
+    signal: np.ndarray,
+    samplerate: int = 48000,
+    blip_region: Optional[Tuple[int, int]] = None,
+    noise_region: Optional[Tuple[int, int]] = None,
+) -> int:
+    """Finds the alignment transient in a recording.
 
-    The convention is a short silence, then a blip. The threshold is taken
-    from the noise floor of that silence so it adapts to the recording level.
+    When CSV region bounds are supplied, the noise floor and blip scan windows
+    are derived from those regions (e.g. NAM v3 places blips at 10.0-12.0 s
+    with noise calibration inside the blip region). Otherwise falls back to
+    the legacy 0.08-0.20 s noise and 0.20-1.00 s scan windows.
     """
-    noise_window = slice(int(0.08 * samplerate), int(0.2 * samplerate))
-    scan_window = slice(int(0.2 * samplerate), int(1.0 * samplerate))
+    if blip_region is not None:
+        blip_start, blip_end = int(blip_region[0]), int(blip_region[1])
+        if noise_region is not None:
+            noise_window = slice(max(0, int(noise_region[0])), max(0, int(noise_region[1])))
+        elif blip_start >= int(0.12 * samplerate):
+            noise_window = slice(
+                blip_start - int(0.12 * samplerate),
+                blip_start - int(0.02 * samplerate),
+            )
+        elif blip_start > 0:
+            noise_window = slice(0, blip_start)
+        else:
+            noise_window = slice(int(0.08 * samplerate), int(0.2 * samplerate))
 
-    if len(signal) <= scan_window.stop:
+        if (
+            noise_region is not None
+            and blip_start <= noise_window.start < noise_window.stop < blip_end
+        ):
+            # NAM v3 places the noise calibration slice inside the blips region
+            # before the first blip; scanning from noise_window.stop skips any
+            # preceding amp decay tail while capturing the first blip.
+            scan_start = noise_window.stop
+        else:
+            # Other published CSVs place blip 1 right on blip_start; allow a
+            # small pre-blip lookback (clamped against noise_window.stop) for
+            # resampling pre-ringing or 1-sample rounding.
+            floor_bound = noise_window.stop if noise_window.stop <= blip_start else 0
+            lookback = min(int(0.05 * samplerate), max(0, blip_start - floor_bound))
+            scan_start = max(0, blip_start - lookback)
+        scan_window = slice(scan_start, blip_end)
+    else:
+        noise_window = (
+            slice(max(0, int(noise_region[0])), max(0, int(noise_region[1])))
+            if noise_region is not None
+            else slice(int(0.08 * samplerate), int(0.2 * samplerate))
+        )
+        scan_window = slice(int(0.2 * samplerate), int(1.0 * samplerate))
+
+    if scan_window.stop <= scan_window.start or len(signal) <= scan_window.stop:
         raise PrepareError(
             "recording is too short to contain an alignment blip "
             f"({len(signal)} samples, need more than {scan_window.stop})"
+        )
+    if noise_window.stop <= noise_window.start or len(signal) < noise_window.stop:
+        raise PrepareError(
+            "recording is too short to calibrate noise floor "
+            f"({len(signal)} samples, need at least {noise_window.stop})"
         )
 
     background = np.max(np.abs(signal[noise_window]))
@@ -97,8 +144,13 @@ def find_blip(signal: np.ndarray, samplerate: int = 48000) -> int:
 CAUSAL_MARGIN = 2
 
 
-def _detect_polarity(input_signal: np.ndarray, target_signal: np.ndarray,
-                     samplerate: int) -> int:
+def _detect_polarity(
+    input_signal: np.ndarray,
+    target_signal: np.ndarray,
+    samplerate: int,
+    blip_x: Optional[int] = None,
+    blip_y: Optional[int] = None,
+) -> int:
     """Returns +1 if the amp preserves polarity, -1 if it inverts it.
 
     For logging only — alignment does not depend on this value because
@@ -116,8 +168,10 @@ def _detect_polarity(input_signal: np.ndarray, target_signal: np.ndarray,
         lobe   = window[:end]
         return int(np.sign(lobe[np.argmax(np.abs(lobe))]))
 
-    blip_x = find_blip(input_signal, samplerate)
-    blip_y = find_blip(target_signal, samplerate)
+    if blip_x is None:
+        blip_x = find_blip(input_signal, samplerate)
+    if blip_y is None:
+        blip_y = find_blip(target_signal, samplerate)
     return _first_lobe_sign(input_signal, blip_x) * _first_lobe_sign(target_signal, blip_y)
 
 
@@ -127,6 +181,7 @@ def _refine_delay(
     coarse: int,
     samplerate: int,
     radius_seconds: float = 0.02,
+    blip_x: Optional[int] = None,
 ) -> int:
     """Refines a coarse blip-based delay by cross-correlating programme content.
 
@@ -147,9 +202,10 @@ def _refine_delay(
     """
     from scipy.signal import correlate
 
+    if blip_x is None:
+        blip_x = find_blip(input_signal, samplerate)
     window = min(int(10.0 * samplerate), len(input_signal) // 4)
-    start  = max(find_blip(input_signal, samplerate) + samplerate,
-                 len(input_signal) // 8)
+    start  = max(blip_x + samplerate, len(input_signal) // 8)
     radius = max(64, int(radius_seconds * samplerate))
 
     low  = start + coarse - radius
@@ -179,6 +235,8 @@ def align(
     target_signal: np.ndarray,
     samplerate: int = 48000,
     offset: int = 0,
+    blip_region: Optional[Tuple[int, int]] = None,
+    noise_region: Optional[Tuple[int, int]] = None,
 ) -> np.ndarray:
     """Shifts the target so that it lines up with the input.
 
@@ -186,10 +244,20 @@ def align(
     an unknown amount; left uncorrected the model would have to learn a pure
     delay, which it cannot do beyond its receptive field.
     """
-    coarse = find_blip(target_signal, samplerate) - find_blip(input_signal, samplerate)
-    polarity = _detect_polarity(input_signal, target_signal, samplerate)
+    blip_x = find_blip(
+        input_signal, samplerate, blip_region=blip_region, noise_region=noise_region
+    )
+    blip_y = find_blip(
+        target_signal, samplerate, blip_region=blip_region, noise_region=noise_region
+    )
+    coarse = blip_y - blip_x
+    polarity = _detect_polarity(
+        input_signal, target_signal, samplerate, blip_x=blip_x, blip_y=blip_y
+    )
     polarity_str = "non-inverting" if polarity >= 0 else "inverting"
-    refined = _refine_delay(input_signal, target_signal, coarse, samplerate)
+    refined = _refine_delay(
+        input_signal, target_signal, coarse, samplerate, blip_x=blip_x
+    )
 
     if refined != coarse:
         LOGGER.info(
@@ -260,24 +328,13 @@ def _split_from_name(name: str) -> Optional[str]:
     return None
 
 
-def _regions_from_csv(
+def _read_csv_rows(
     path: Path, samplerate: int, original_samplerate: int
-) -> Dict[str, List[Tuple[int, int]]]:
-    """Reads region markers in Reaper's exported csv format.
-
-    Bounds are sample indices, so they only mean something together with the
-    rate they were measured at. A region named 'samplerate' carries that rate
-    as its end offset; without one we assume the recording's own rate. Bounds
-    are then rescaled to the rate being trained at, which is what lets a 48 kHz
-    capture be trained at 44.1 kHz.
-
-    Two naming conventions are supported. Region names are tried first; files
-    that instead carry descriptive names fall back to the region colour, where
-    red is training, blue validation and green test.
-    """
+) -> Tuple[List[List[str]], float]:
+    """Reads numeric region rows and computes the samplerate rescaling factor."""
     import csv
 
-    rows = []
+    rows: List[List[str]] = []
     with open(path, newline="", encoding="utf-8-sig") as handle:
         reader = csv.reader(handle)
         next(reader, None)  # header
@@ -303,6 +360,49 @@ def _regions_from_csv(
         LOGGER.info(
             "  rescaling region bounds from %d to %d Hz", reference, samplerate
         )
+    return rows, scale
+
+
+def _alignment_regions_from_csv(
+    path: Path, samplerate: int, original_samplerate: int
+) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+    """Extracts scaled (blips, noise) regions from a Reaper region CSV.
+
+    Disabled regions ending with '_' (such as nam_v2's trailing 'blips_') are
+    ignored. Returns (blip_region, noise_region), each Optional[(start, end)].
+    """
+    rows, scale = _read_csv_rows(path, samplerate, original_samplerate)
+    blip_region: Optional[Tuple[int, int]] = None
+    noise_region: Optional[Tuple[int, int]] = None
+
+    for row in rows:
+        name = row[1].strip().lower()
+        if not name or name.endswith("_"):
+            continue
+        if blip_region is None and name in ("blips", "blip"):
+            blip_region = (int(int(row[2]) * scale), int(int(row[3]) * scale))
+        elif noise_region is None and name == "noise":
+            noise_region = (int(int(row[2]) * scale), int(int(row[3]) * scale))
+
+    return blip_region, noise_region
+
+
+def _regions_from_csv(
+    path: Path, samplerate: int, original_samplerate: int
+) -> Dict[str, List[Tuple[int, int]]]:
+    """Reads region markers in Reaper's exported csv format.
+
+    Bounds are sample indices, so they only mean something together with the
+    rate they were measured at. A region named 'samplerate' carries that rate
+    as its end offset; without one we assume the recording's own rate. Bounds
+    are then rescaled to the rate being trained at, which is what lets a 48 kHz
+    capture be trained at 44.1 kHz.
+
+    Two naming conventions are supported. Region names are tried first; files
+    that instead carry descriptive names fall back to the region colour, where
+    red is training, blue validation and green test.
+    """
+    rows, scale = _read_csv_rows(path, samplerate, original_samplerate)
 
     regions: Dict[str, List[Tuple[int, int]]] = {name: [] for name in SPLITS}
 
@@ -414,9 +514,20 @@ def run(experiment, force: bool = False) -> Dict[str, Any]:
         input_signal, original_rate = _load_audio(input_path, samplerate)
         target_signal, _ = _load_audio(target_path, samplerate)
 
+        blip_region: Optional[Tuple[int, int]] = None
+        noise_region: Optional[Tuple[int, int]] = None
         if do_align:
+            if config.params.csv:
+                blip_region, noise_region = _alignment_regions_from_csv(
+                    Path(config.params.csv), samplerate, original_rate
+                )
             target_signal = align(
-                input_signal, target_signal, samplerate, offset=align_offset
+                input_signal,
+                target_signal,
+                samplerate,
+                offset=align_offset,
+                blip_region=blip_region,
+                noise_region=noise_region,
             )
 
         length = min(len(input_signal), len(target_signal))

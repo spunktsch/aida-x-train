@@ -165,7 +165,7 @@ def entry_to_config(
     samplerate = int(rate or 48000)
     # The training rate is authoritative; the metadata copy is a duplicate that
     # the original pipeline overwrote at run time.
-    metadata["samplerate"] = str(samplerate)
+    metadata["samplerate"] = samplerate
 
     if architecture is not None:
         model: Dict[str, Any] = dict(architecture)
@@ -190,14 +190,18 @@ def entry_to_config(
     model.setdefault("normalization", False)
     model["samplerate"] = samplerate
 
+    params_out: Dict[str, Any] = {
+        "n": count,
+        "datasets": datasets,
+        "csv": raw_params.get("csv"),
+    }
+    if count > 0:
+        params_out["param_names"] = list(names)
+
     return {
         "version": 1,
         "model_config": model,
-        "params": {
-            "n": count,
-            "datasets": datasets,
-            "csv": raw_params.get("csv"),
-        },
+        "params": params_out,
         "metadata": metadata,
     }
 

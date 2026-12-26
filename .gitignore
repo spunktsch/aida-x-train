@@ -25,3 +25,7 @@ recordings/
 *.wav
 *.npy
 runs/
+
+# Local virtual environments and pytest cache
+.venv/
+.pytest_cache/

@@ -148,7 +148,7 @@ def validate_info_labels(info_labels_path, config):
         traceback.print_exc()
         return False
 
-def test_generate_edge_impulse_dataset(config_path):
+def run_generate_edge_impulse_dataset(config_path):
     """
     Main test function for generate_edge_impulse_dataset.
     Assumes config file has been created by test_generate_config.
@@ -223,7 +223,7 @@ if __name__ == "__main__":
     print("RUNNING EDGE IMPULSE DATASET GENERATION TEST")
     print("=" * 70)
 
-    success = test_generate_edge_impulse_dataset(config_path)
+    success = run_generate_edge_impulse_dataset(config_path)
 
     # Final results
     print("\n" + "=" * 70)

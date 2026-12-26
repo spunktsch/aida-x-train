@@ -139,12 +139,14 @@ class PreEmphasis(nn.Module):
             raise ValueError(f"unknown pre-emphasis filter type: {filter_type!r}")
 
     def forward(self, output: torch.Tensor, target: torch.Tensor):
-        # (seq, batch, ch) -> (batch, ch, seq) for auraloss, then back
-        o = output.permute(1, 2, 0)
-        t = target.permute(1, 2, 0)
+        # (seq, batch, ch) -> (batch, ch, seq) for auraloss, then back.
+        # Make tensors contiguous before F.conv1d (auraloss.FIRFilter) to avoid
+        # CUDA illegal memory access issues on newer PyTorch/CUDA builds.
+        o = output.permute(1, 2, 0).contiguous()
+        t = target.permute(1, 2, 0).contiguous()
         for f in self.filters:
             o, t = f(o, t)
-        return o.permute(2, 0, 1), t.permute(2, 0, 1)
+        return o.permute(2, 0, 1).contiguous(), t.permute(2, 0, 1).contiguous()
 
 
 class CompositeLoss(nn.Module):

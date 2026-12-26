@@ -1,0 +1,342 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/spunktsch/aida-x-train/main/schemas/runpod-job-v1.json",
+  "title": "AIDA-X RunPod Serverless Job Contract v1",
+  "description": "Authoritative JSON Schema for RunPod Serverless training jobs (request v1.0 & v1.1, live progress updates, completion responses, and structured errors) shared between aida-x-train and AIDA-X aidadx_train_client.",
+  "oneOf": [
+    { "$ref": "#/$defs/runpod_envelope" },
+    { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/progress" },
+    { "$ref": "#/$defs/completion" },
+    { "$ref": "#/$defs/error" }
+  ],
+  "$defs": {
+    "http_url": {
+      "type": "string",
+      "minLength": 8,
+      "pattern": "^https?://[^\\s/]+(/.*)?$"
+    },
+    "nullable_http_url": {
+      "oneOf": [
+        { "$ref": "#/$defs/http_url" },
+        { "type": "null" }
+      ]
+    },
+    "preset_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+    },
+    "input_preset": {
+      "type": "string",
+      "enum": ["aidax", "nam_v1", "nam_v2", "nam_v3"]
+    },
+    "csv_preset": {
+      "type": "string",
+      "enum": ["aidax", "nam_v1", "nam_v2", "nam_v3"]
+    },
+    "phase_name": {
+      "type": "string",
+      "enum": ["download", "prepare", "validate", "train", "evaluate", "export", "upload"]
+    },
+    "param_names": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 2,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "properties": {
+        "name": { "type": ["string", "null"] },
+        "author": { "type": ["string", "null"] },
+        "gear_make": { "type": ["string", "null"] },
+        "license": { "type": ["string", "null"] },
+        "input_level_dbu": { "type": ["number", "null"] },
+        "output_level_dbu": { "type": ["number", "null"] },
+        "in_gain": { "type": ["number", "null"] },
+        "out_gain": { "type": ["number", "null"] },
+        "samplerate": { "type": ["integer", "null"], "minimum": 1 },
+        "esr": { "type": ["number", "null"] },
+        "snr_db": { "type": ["number", "null"] },
+        "param_names": { "$ref": "#/$defs/param_names" }
+      },
+      "additionalProperties": true
+    },
+    "dataset_item": {
+      "type": "object",
+      "required": ["target_url"],
+      "properties": {
+        "input_url": { "$ref": "#/$defs/nullable_http_url" },
+        "input_preset": {
+          "oneOf": [
+            { "$ref": "#/$defs/input_preset" },
+            { "type": "null" }
+          ]
+        },
+        "target_url": { "$ref": "#/$defs/http_url" },
+        "params": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0
+          }
+        }
+      },
+      "not": {
+        "properties": {
+          "input_url": { "type": "string" },
+          "input_preset": { "type": "string" }
+        },
+        "required": ["input_url", "input_preset"]
+      },
+      "additionalProperties": false
+    },
+    "request": {
+      "type": "object",
+      "properties": {
+        "schema_version": { "type": "integer", "const": 1 },
+        "job_id": { "type": ["string", "null"], "minLength": 1 },
+        "input_url": { "$ref": "#/$defs/nullable_http_url" },
+        "input_preset": {
+          "oneOf": [
+            { "$ref": "#/$defs/input_preset" },
+            { "type": "null" }
+          ]
+        },
+        "target_url": { "$ref": "#/$defs/nullable_http_url" },
+        "datasets": {
+          "oneOf": [
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/dataset_item" }
+            },
+            { "type": "null" }
+          ]
+        },
+        "param_names": {
+          "oneOf": [
+            { "$ref": "#/$defs/param_names" },
+            { "type": "null" }
+          ]
+        },
+        "csv_url": { "$ref": "#/$defs/nullable_http_url" },
+        "csv_preset": {
+          "oneOf": [
+            { "$ref": "#/$defs/csv_preset" },
+            { "type": "null" }
+          ]
+        },
+        "config_preset": {
+          "oneOf": [
+            { "$ref": "#/$defs/preset_name" },
+            { "type": "null" }
+          ]
+        },
+        "config": { "type": ["object", "null"] },
+        "model_config": { "type": ["object", "null"] },
+        "training": { "type": ["object", "null"] },
+        "metadata": {
+          "oneOf": [
+            { "$ref": "#/$defs/metadata" },
+            { "type": "null" }
+          ]
+        },
+        "upload_url": { "$ref": "#/$defs/nullable_http_url" },
+        "metrics_upload_url": { "$ref": "#/$defs/nullable_http_url" }
+      },
+      "not": {
+        "properties": {
+          "input_url": { "type": "string" },
+          "input_preset": { "type": "string" }
+        },
+        "required": ["input_url", "input_preset"]
+      },
+      "oneOf": [
+        {
+          "title": "v1.0 snapshot request",
+          "required": ["target_url"],
+          "properties": {
+            "target_url": { "$ref": "#/$defs/http_url" },
+            "datasets": { "type": "null" }
+          },
+          "oneOf": [
+            {
+              "required": ["input_url"],
+              "properties": { "input_url": { "$ref": "#/$defs/http_url" } }
+            },
+            {
+              "required": ["input_preset"],
+              "properties": { "input_preset": { "$ref": "#/$defs/input_preset" } }
+            }
+          ]
+        },
+        {
+          "title": "v1.1 multi-dataset / parametric request",
+          "required": ["datasets"],
+          "properties": {
+            "datasets": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/$defs/dataset_item" }
+            },
+            "target_url": { "type": "null" }
+          },
+          "anyOf": [
+            {
+              "required": ["input_preset"],
+              "properties": { "input_preset": { "$ref": "#/$defs/input_preset" } }
+            },
+            {
+              "required": ["input_url"],
+              "properties": { "input_url": { "$ref": "#/$defs/http_url" } }
+            },
+            {
+              "properties": {
+                "datasets": {
+                  "type": "array",
+                  "items": {
+                    "oneOf": [
+                      {
+                        "required": ["input_url"],
+                        "properties": { "input_url": { "$ref": "#/$defs/http_url" } }
+                      },
+                      {
+                        "required": ["input_preset"],
+                        "properties": { "input_preset": { "$ref": "#/$defs/input_preset" } }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "runpod_envelope": {
+      "type": "object",
+      "required": ["input"],
+      "properties": {
+        "input": { "$ref": "#/$defs/request" },
+        "webhook": { "$ref": "#/$defs/nullable_http_url" },
+        "policy": { "type": ["object", "null"] }
+      },
+      "additionalProperties": false
+    },
+    "progress": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "phase",
+        "phase_index",
+        "phase_total",
+        "epoch",
+        "total_epochs",
+        "train_loss",
+        "val_metric",
+        "val_esr",
+        "best_esr",
+        "elapsed_sec",
+        "eta_sec"
+      ],
+      "properties": {
+        "schema_version": { "type": "integer", "const": 1 },
+        "phase": { "$ref": "#/$defs/phase_name" },
+        "phase_index": { "type": "integer", "minimum": 1 },
+        "phase_total": { "type": "integer", "minimum": 1 },
+        "epoch": { "type": ["integer", "null"], "minimum": 0 },
+        "total_epochs": { "type": ["integer", "null"], "minimum": 1 },
+        "train_loss": { "type": ["number", "null"] },
+        "val_metric": { "type": ["number", "null"] },
+        "val_esr": { "type": ["number", "null"] },
+        "best_esr": { "type": ["number", "null"] },
+        "elapsed_sec": { "type": "number", "minimum": 0.0 },
+        "eta_sec": { "type": ["number", "null"], "minimum": 0.0 }
+      },
+      "additionalProperties": false
+    },
+    "completion": {
+      "type": "object",
+      "required": [
+        "status",
+        "job_id",
+        "size_bytes",
+        "uploaded",
+        "metrics_uploaded",
+        "metrics",
+        "timings_sec"
+      ],
+      "properties": {
+        "status": { "type": "string", "const": "completed" },
+        "job_id": { "type": ["string", "null"] },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "uploaded": { "type": "boolean" },
+        "metrics_uploaded": { "type": "boolean" },
+        "metrics": {
+          "type": "object",
+          "properties": {
+            "esr": { "type": ["number", "null"] },
+            "snr_db": { "type": ["number", "null"] },
+            "dc": { "type": ["number", "null"] },
+            "esr_pre_emphasised": { "type": ["number", "null"] },
+            "training_loss": { "type": ["number", "null"] },
+            "epoch": { "type": ["integer", "null"], "minimum": 0 },
+            "samples": { "type": ["integer", "null"], "minimum": 0 },
+            "seconds": { "type": ["number", "null"], "minimum": 0.0 },
+            "split": { "type": ["string", "null"] },
+            "checkpoint": { "type": ["string", "null"] }
+          },
+          "additionalProperties": true
+        },
+        "timings_sec": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0.0
+          }
+        },
+        "model_aidax": {
+          "type": "object",
+          "properties": {
+            "in_shape": { "type": "array" },
+            "samplerate": { "type": "number", "exclusiveMinimum": 0 },
+            "metadata": { "$ref": "#/$defs/metadata" }
+          },
+          "additionalProperties": true
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "uploaded": { "const": false } }, "required": ["uploaded"] },
+          "then": { "required": ["model_aidax"] }
+        },
+        {
+          "if": { "properties": { "uploaded": { "const": true } }, "required": ["uploaded"] },
+          "then": { "not": { "required": ["model_aidax"] } }
+        }
+      ],
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": ["status", "job_id", "error_type", "error"],
+      "properties": {
+        "status": { "type": "string", "const": "failed" },
+        "job_id": { "type": ["string", "null"] },
+        "error_type": { "type": "string", "enum": ["user_error", "infra_error"] },
+        "error": { "type": "string", "minLength": 1 }
+      },
+      "additionalProperties": false
+    }
+  }
+}
