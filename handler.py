@@ -265,6 +265,8 @@ def resolve_config_preset(preset: Optional[str]) -> Path:
 
 def resolve_csv_preset(preset: Optional[str]) -> Path:
     """Resolve a CSV preset strictly inside `dataset/csv/`."""
+    if preset is not None and not isinstance(preset, str):
+        raise UserInputError(f"Invalid csv_preset: {preset!r}")
     key = (preset or DEFAULT_CSV_PRESET).strip().lower()
     filename = CSV_PRESETS.get(key)
     if not filename:
@@ -631,6 +633,8 @@ def _run_phase(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
     )
 
@@ -741,7 +745,12 @@ def handler(job: Dict[str, Any]) -> Dict[str, Any]:
     job_input = job.get("input") or {}
     if not isinstance(job_input, dict):
         return _error_response("user_error", "'input' must be a JSON object.", job.get("id"))
-    job_id = job_input.get("job_id") or job.get("id")
+    raw_input_job_id = job_input.get("job_id")
+    if raw_input_job_id is not None and not isinstance(raw_input_job_id, str):
+        fallback_id = job.get("id") if isinstance(job.get("id"), str) else None
+        return _error_response("user_error", "'job_id' must be a string or null.", fallback_id)
+    fallback_id = job.get("id") if isinstance(job.get("id"), str) else None
+    job_id = raw_input_job_id or fallback_id
     timings: Dict[str, float] = {}
     job_start = time.monotonic()
 
