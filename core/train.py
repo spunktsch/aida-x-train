@@ -64,7 +64,12 @@ def _load_split(dataset_dir: Path, split: str, device: torch.device):
 
 
 def _segment(
-    x: torch.Tensor, y: torch.Tensor, length: int, pieces=None, context: int = 0
+    x: torch.Tensor,
+    y: torch.Tensor,
+    length: int,
+    pieces=None,
+    context: int = 0,
+    jitter: bool = False,
 ):
     """Chops a recording into equal segments: (seq_len, batch, channels).
 
@@ -75,16 +80,9 @@ def _segment(
     end of the previous one. The first `context` samples of a piece can only
     ever serve as context. The caller masks the prefix out of the loss.
 
-    `pieces` gives the lengths of the contiguous stretches of audio that were
-    concatenated to build the split. Segments are cut inside a piece and never
-    across a join: at a join the target is still decaying from audio that is no
-    longer present in the input, so a segment spanning one asks the model to
-    reproduce something it cannot see. With a distorting amplifier at high gain
-    that decay can last a long time.
-
-    Captures should use regions of about half a second to a second for the same
-    reason - long enough to be useful, short enough that bleed between adjacent
-    regions stays small.
+    With `jitter=True`, each piece starts at a random offset in
+    `[0, min(length, max_slack)]` so every epoch samples fresh phase/transient
+    alignments without ever crossing a piece join.
     """
     if not pieces:
         pieces = [x.shape[0]]
@@ -97,7 +95,16 @@ def _segment(
         if count == 0:
             dropped += size
         else:
-            starts = offset + torch.arange(count, device=x.device) * length
+            shift = 0
+            if jitter:
+                slack = size - (count * length + context)
+                if slack > 0:
+                    shift = random.randint(0, slack)
+                elif count > 1:
+                    # Drop 1 segment to open up a full `length`-sample jitter window
+                    count -= 1
+                    shift = random.randint(0, length - 1)
+            starts = offset + shift + torch.arange(count, device=x.device) * length
             index = starts[:, None] + torch.arange(window, device=x.device)[None, :]
             xs.append(x[index])
             ys.append(y[index])
@@ -149,12 +156,49 @@ def _build_scheduler(optimizer: torch.optim.Optimizer, training):
         return torch.optim.lr_scheduler.ExponentialLR(
             optimizer, gamma=training.scheduler_gamma
         )
+    if training.scheduler == "cosine":
+        return torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=max(1, training.epochs),
+            eta_min=training.min_learning_rate,
+        )
     return torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer,
         factor=training.scheduler_factor,
         patience=training.scheduler_patience,
         min_lr=training.min_learning_rate,
     )
+
+
+class _ModelEMA:
+    """Lightweight GPU-resident Exponential Moving Average of model parameters."""
+
+    def __init__(self, model: torch.nn.Module, decay: float):
+        self.decay = decay
+        self.shadow = {
+            k: v.detach().clone() for k, v in model.state_dict().items()
+        }
+        self._backup: Optional[Dict[str, torch.Tensor]] = None
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        d = self.decay
+        for k, v in model.state_dict().items():
+            if v.is_floating_point():
+                self.shadow[k].mul_(d).add_(v.detach(), alpha=1.0 - d)
+            else:
+                self.shadow[k].copy_(v)
+
+    def apply_to(self, model: torch.nn.Module) -> None:
+        self._backup = {
+            k: v.detach().clone() for k, v in model.state_dict().items()
+        }
+        model.load_state_dict(self.shadow, strict=True)
+
+    def restore(self, model: torch.nn.Module) -> None:
+        if self._backup is not None:
+            model.load_state_dict(self._backup, strict=True)
+            self._backup = None
 
 
 def _save_checkpoint(path: Path, **state: Any) -> None:
@@ -231,13 +275,19 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
         LOGGER.info("Training targets scaled by %.4f", linear_gain)
 
     pieces = manifest.get("pieces", {})
+    x_train_raw, y_train_raw = x_train, y_train
     x_train, y_train = _segment(
-        x_train, y_train, training.segment_length, pieces.get("train"), context
+        x_train_raw, y_train_raw, training.segment_length, pieces.get("train"), context
     )
     if x_val is not None:
         x_val, y_val = _segment(
             x_val, y_val, training.segment_length, pieces.get("val"), context
         )
+    ema = _ModelEMA(model, training.ema_decay) if training.ema_decay > 0.0 else None
+    if ema is not None:
+        LOGGER.info("EMA enabled (decay=%.4f)", training.ema_decay)
+    if training.random_offset:
+        LOGGER.info("Random per-epoch segment offset jitter enabled")
     if context:
         LOGGER.info(
             "Context windows: %d real samples ahead of each %d-sample segment",
@@ -265,6 +315,8 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
         torch.set_rng_state(state["rng"].cpu().to(torch.uint8))
         start_epoch = state["epoch"] + 1
         best_loss = state["best_loss"]
+        if ema is not None and "ema" in state:
+            ema.shadow = {k: v.to(device) for k, v in state["ema"].items()}
         LOGGER.info("Resuming from epoch %d (best %.6f)", start_epoch, best_loss)
 
         if start_epoch >= training.epochs:
@@ -297,6 +349,15 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
     started = time.time()
 
     for epoch in range(start_epoch, training.epochs):
+        if training.random_offset:
+            x_train, y_train = _segment(
+                x_train_raw,
+                y_train_raw,
+                training.segment_length,
+                pieces.get("train"),
+                context,
+                jitter=True,
+            )
         model.train()
         order = torch.randperm(x_train.shape[1], device=device)
         epoch_loss, batches = 0.0, 0
@@ -341,6 +402,17 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
                         prediction[scored:].float(), chunk_y[scored:].float()
                     )
 
+                if not torch.isfinite(loss):
+                    LOGGER.warning(
+                        "non-finite loss (%.4g) at epoch %d; skipping chunk",
+                        float(loss.detach()),
+                        epoch + 1,
+                    )
+                    optimizer.zero_grad(set_to_none=True)
+                    if recurrent:
+                        model.detach_hidden()
+                    continue
+
                 optimizer.zero_grad(set_to_none=True)
                 scaler.scale(loss).backward()
                 if training.grad_clip:
@@ -350,6 +422,8 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
                     )
                 scaler.step(optimizer)
                 scaler.update()
+                if ema is not None:
+                    ema.update(model)
 
                 if recurrent:
                     # Cut the graph so the next chunk does not backpropagate
@@ -363,6 +437,8 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
             batches += 1
 
         train_loss = epoch_loss / max(batches, 1)
+        if ema is not None:
+            ema.apply_to(model)
         val_loss = _validate(
             model, criterion, x_val, y_val, training, recurrent, device,
             silence_threshold, context,
@@ -384,8 +460,11 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
                 loss=best_loss,
                 config=config.to_dict(),
             )
+        if ema is not None:
+            ema.restore(model)
 
         if (epoch + 1) % training.checkpoint_every == 0 or improved:
+            ckpt_extra = {"ema": ema.shadow} if ema is not None else {}
             _save_checkpoint(
                 experiment.last_checkpoint,
                 model=model.state_dict(),
@@ -396,6 +475,7 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
                 epoch=epoch,
                 best_loss=best_loss,
                 config=config.to_dict(),
+                **ckpt_extra,
             )
 
         history.append(

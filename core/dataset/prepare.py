@@ -170,8 +170,38 @@ def _refine_delay(
     delta_neg = int((-correlation).argmax())  - radius
 
     # Pick whichever candidate is closer to the coarse blip estimate.
-    delta = delta_pos if abs(delta_pos) <= abs(delta_neg) else delta_neg
-    return coarse + delta
+    if abs(delta_pos) <= abs(delta_neg):
+        peak_idx = int(correlation.argmax())
+        delta = delta_pos
+        corr_signed = correlation
+    else:
+        peak_idx = int((-correlation).argmax())
+        delta = delta_neg
+        corr_signed = -correlation
+
+    frac = 0.0
+    if 0 < peak_idx < len(corr_signed) - 1:
+        y0 = float(corr_signed[peak_idx - 1])
+        y1 = float(corr_signed[peak_idx])
+        y2 = float(corr_signed[peak_idx + 1])
+        denom = y0 - 2.0 * y1 + y2
+        if abs(denom) > 1e-12:
+            frac = float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5))
+
+    return coarse + delta, frac
+
+
+def _fractional_shift(signal: np.ndarray, frac_samples: float) -> np.ndarray:
+    """Shifts a 1-D signal by a fractional delay `frac_samples` in [-0.5, 0.5]
+    using a linear-phase FFT shift (positive shifts target earlier to remove lag)."""
+    if abs(frac_samples) < 1e-4 or signal.size < 8:
+        return signal
+    n = signal.size
+    spec = np.fft.rfft(signal.astype(np.float64))
+    freqs = np.fft.rfftfreq(n)
+    phase = np.exp(2j * np.pi * freqs * frac_samples)
+    shifted = np.fft.irfft(spec * phase, n=n)
+    return shifted.astype(np.float32)
 
 
 def align(
@@ -179,6 +209,7 @@ def align(
     target_signal: np.ndarray,
     samplerate: int = 48000,
     offset: int = 0,
+    subsample: bool = False,
 ) -> np.ndarray:
     """Shifts the target so that it lines up with the input.
 
@@ -189,13 +220,14 @@ def align(
     coarse = find_blip(target_signal, samplerate) - find_blip(input_signal, samplerate)
     polarity = _detect_polarity(input_signal, target_signal, samplerate)
     polarity_str = "non-inverting" if polarity >= 0 else "inverting"
-    refined = _refine_delay(input_signal, target_signal, coarse, samplerate)
+    refined, frac = _refine_delay(input_signal, target_signal, coarse, samplerate)
 
     if refined != coarse:
         LOGGER.info(
-            "  delay %d samples (%.2f ms), refined from blip coarse %d [%s]",
+            "  delay %d%+.3f samples (%.3f ms), refined from blip coarse %d [%s]",
             refined,
-            1000.0 * refined / samplerate,
+            frac if subsample else 0.0,
+            1000.0 * (refined + (frac if subsample else 0.0)) / samplerate,
             coarse,
             polarity_str,
         )
@@ -212,23 +244,39 @@ def align(
     delay = refined + CAUSAL_MARGIN - offset
 
     if delay < 0:
-        # The target cannot genuinely precede the input: a real device is
-        # causal. A negative value here means the recording pair is mismatched
-        # or the blip is absent; the model cannot be trained on acausal data.
-        raise PrepareError(
-            f"estimated delay is negative ({delay} samples after causal margin "
-            f"of {CAUSAL_MARGIN}), which would make the target precede the input; "
-            "check that the recordings are a matching pair and both contain the "
-            "alignment blip"
-        )
+        # On DAW-latency-compensated recordings with heavy high-gain clipping,
+        # linear cross-correlation can be pulled slightly negative by nonlinear
+        # phase lead even though the blip onset itself is causal (`coarse >= 0`).
+        # Fall back to the causal blip estimate instead of aborting.
+        if coarse >= 0:
+            fallback = max(0, coarse + CAUSAL_MARGIN - offset)
+            LOGGER.warning(
+                "  xcorr refined delay went negative (%d; high-gain clipping phase lead); "
+                "falling back to causal blip delay %d samples",
+                delay,
+                fallback,
+            )
+            delay = fallback
+            frac = 0.0
+        else:
+            raise PrepareError(
+                f"estimated delay is negative ({delay} samples after causal margin "
+                f"of {CAUSAL_MARGIN}), which would make the target precede the input; "
+                "check that the recordings are a matching pair and both contain the "
+                "alignment blip"
+            )
 
     if delay == 0:
-        return target_signal
+        out = target_signal
+    else:
+        shifted = target_signal[delay : delay + len(input_signal)]
+        out = np.concatenate(
+            [shifted, np.zeros(len(input_signal) - len(shifted), np.float32)]
+        )
 
-    shifted = target_signal[delay : delay + len(input_signal)]
-    return np.concatenate(
-        [shifted, np.zeros(len(input_signal) - len(shifted), np.float32)]
-    )
+    if subsample and abs(frac) >= 1e-3:
+        out = _fractional_shift(out, frac)
+    return out
 
 
 # Region colours used by the published datasets, for files whose region names
@@ -415,8 +463,13 @@ def run(experiment, force: bool = False) -> Dict[str, Any]:
         target_signal, _ = _load_audio(target_path, samplerate)
 
         if do_align:
+            do_subsample = bool(config.model.get("subsample_align", False))
             target_signal = align(
-                input_signal, target_signal, samplerate, offset=align_offset
+                input_signal,
+                target_signal,
+                samplerate,
+                offset=align_offset,
+                subsample=do_subsample,
             )
 
         length = min(len(input_signal), len(target_signal))

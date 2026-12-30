@@ -78,8 +78,16 @@ class TrainingConfig:
     # "exponential" multiplies it by `scheduler_gamma` after every epoch
     # regardless of the validation loss. It ignores the plateau settings and
     # has no floor.
+    # "cosine" anneals smoothly from `learning_rate` down to `min_learning_rate`
+    # over `epochs` via CosineAnnealingLR.
     scheduler: str = "plateau"
     scheduler_gamma: float = 0.994
+    # Re-slice training pieces with a fresh random start offset every epoch
+    # (never crossing piece boundaries), multiplying effective transient/phase
+    # diversity from existing recordings without needing new captures.
+    random_offset: bool = False
+    # Exponential Moving Average decay for model weights (0.0 disables, e.g. 0.995).
+    ema_decay: float = 0.0
     # L2 penalty handed to Adam. 0 disables it. Typically 1e-6 or less.
     weight_decay: float = 0.0
     # Gradient-norm clipping. Recurrent models on audio produce occasional very
@@ -116,8 +124,12 @@ class TrainingConfig:
             raise ConfigError("training.scheduler_factor must be in (0, 1)")
         if self.validation_metric not in ("loss", "esr"):
             raise ConfigError("training.validation_metric must be one of: loss, esr")
-        if self.scheduler not in ("plateau", "exponential"):
-            raise ConfigError("training.scheduler must be one of: plateau, exponential")
+        if self.scheduler not in ("plateau", "exponential", "cosine"):
+            raise ConfigError(
+                "training.scheduler must be one of: plateau, exponential, cosine"
+            )
+        if not 0.0 <= self.ema_decay < 1.0:
+            raise ConfigError("training.ema_decay must be in [0, 1)")
         if not 0.0 < self.scheduler_gamma <= 1.0:
             raise ConfigError("training.scheduler_gamma must be in (0, 1]")
         if self.weight_decay < 0:

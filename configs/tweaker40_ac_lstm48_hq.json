@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "model_config": {
+    "model": "SimpleRNN",
+    "unit_type": "LSTM",
+    "hidden_size": 48,
+    "num_layers": 1,
+    "samplerate": 48000,
+    "loss_functions": {
+      "esr": 0.7,
+      "mrstft": 0.2,
+      "dc": 0.1
+    },
+    "pre_filt": "awlp",
+    "normalization": false,
+    "subsample_align": true
+  },
+  "params": {
+    "n": 1,
+    "datasets": [
+      {
+        "input": "dataset/200623-tw40/input.wav",
+        "target": "dataset/200623-tw40/tw40-ac-clean-2.wav",
+        "params": {
+          "gain": 0.2
+        }
+      },
+      {
+        "input": "dataset/200623-tw40/input.wav",
+        "target": "dataset/200623-tw40/tw40-ac-clean-4.wav",
+        "params": {
+          "gain": 0.4
+        }
+      },
+      {
+        "input": "dataset/200623-tw40/input.wav",
+        "target": "dataset/200623-tw40/tw40-ac-clean-6.wav",
+        "params": {
+          "gain": 0.6
+        }
+      },
+      {
+        "input": "dataset/200623-tw40/input.wav",
+        "target": "dataset/200623-tw40/tw40-ac-clean-8.wav",
+        "params": {
+          "gain": 0.8
+        }
+      },
+      {
+        "input": "dataset/200623-tw40/input.wav",
+        "target": "dataset/200623-tw40/tw40-ac-clean-10.wav",
+        "params": {
+          "gain": 1.0
+        }
+      }
+    ],
+    "csv": "dataset/200623-tw40/input.csv"
+  },
+  "training": {
+    "epochs": 500,
+    "batch_size": 16,
+    "segment_length": 24000,
+    "warmup_length": 1536,
+    "context_windows": true,
+    "tbptt_interval": 2048,
+    "validation_metric": "esr",
+    "learning_rate": 0.0025,
+    "scheduler": "cosine",
+    "min_learning_rate": 1e-05,
+    "random_offset": true,
+    "ema_decay": 0.99,
+    "weight_decay": 0.0,
+    "grad_clip": 1.0,
+    "precision": "off",
+    "allow_tf32": true,
+    "early_stopping_patience": 60,
+    "seed": 42
+  },
+  "metadata": {
+    "name": "Egnater Tweaker 40 - AC Clean (LSTM48)",
+    "gear_make": "Egnater",
+    "gear_model": "Tweaker 40 (AC)",
+    "tone_type": "Vox AC-style chime & breakup",
+    "license": "CC BY-NC 4.0"
+  }
+}
