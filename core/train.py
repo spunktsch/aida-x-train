@@ -204,7 +204,12 @@ class _ModelEMA:
 def _save_checkpoint(path: Path, **state: Any) -> None:
     tmp = path.with_suffix(".tmp")
     torch.save(state, tmp)
-    tmp.replace(path)  # atomic, so an interrupted save cannot corrupt the file
+    try:
+        tmp.replace(path)  # atomic on local FS
+    except OSError:
+        # Google Drive FUSE on Colab occasionally rejects atomic replace over an open/synced file
+        import shutil
+        shutil.move(str(tmp), str(path))
 
 
 def run(experiment, resume: bool = True) -> Dict[str, Any]:
@@ -351,6 +356,8 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
     for epoch in range(start_epoch, training.epochs):
         ep_t0 = time.time()
         if training.random_offset:
+            # Free previous epoch's segmented GPU copy before allocating the new jittered one
+            del x_train, y_train
             x_train, y_train = _segment(
                 x_train_raw,
                 y_train_raw,
@@ -524,12 +531,16 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
                 "skipped_nan": skipped_nan,
             }
         )
-        # Persist history every epoch (atomically) so live Colab / UI charts can plot in real time.
+        # Persist history every epoch so live Colab / UI charts can plot in real time.
         hist_path = experiment.log_dir / "history.json"
         hist_tmp = hist_path.with_suffix(".tmp")
         with open(hist_tmp, "w") as handle:
             json.dump(history, handle)
-        hist_tmp.replace(hist_path)
+        try:
+            hist_tmp.replace(hist_path)
+        except OSError:
+            import shutil
+            shutil.move(str(hist_tmp), str(hist_path))
 
         nan_note = f"  [skip_nan:{skipped_nan}]" if skipped_nan else ""
         LOGGER.info(
