@@ -327,6 +327,13 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
     # blip, between takes), so skip chunks with no signal in them rather than
     # distorting the metric with a large epsilon.
     silence_threshold = float(config.model.get("silence_threshold", 1.0e-6))
+    # Optional per-segment input-energy gate: on high-gain captures the amp's
+    # tube noise/hum during input silence easily exceeds `silence_threshold` on
+    # the target, so masking segments where input audio (channel 0) is silent
+    # stops ESR/DC from fitting random noise.
+    input_silence_threshold = float(
+        config.model.get("input_silence_threshold", 0.0)
+    )
 
     history = []
     hist_path = experiment.log_dir / "history.json"
@@ -380,10 +387,26 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
                         model.detach_hidden()
                     continue
 
+                active = None
+                if input_silence_threshold > 0.0:
+                    in_energy = torch.mean(chunk_x[scored:, :, 0] ** 2, dim=0)
+                    active = in_energy >= input_silence_threshold
+                    if not bool(active.any()):
+                        if recurrent:
+                            with torch.no_grad():
+                                _forward(model, chunk_x, recurrent)
+                            model.detach_hidden()
+                        continue
+
                 with _autocast(training.precision, device):
                     prediction = _forward(model, chunk_x, recurrent)
+                    pred_scored = prediction[scored:]
+                    tgt_scored = chunk_y[scored:]
+                    if active is not None and not bool(active.all()):
+                        pred_scored = pred_scored[:, active]
+                        tgt_scored = tgt_scored[:, active]
                     loss, _ = criterion.compute(
-                        prediction[scored:].float(), chunk_y[scored:].float()
+                        pred_scored.float(), tgt_scored.float()
                     )
 
                 if not torch.isfinite(loss):
