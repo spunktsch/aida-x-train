@@ -157,10 +157,45 @@ def _build_scheduler(optimizer: torch.optim.Optimizer, training):
     )
 
 
+def _parameters_finite(model: torch.nn.Module) -> bool:
+    return all(
+        bool(torch.isfinite(p).all())
+        for p in model.state_dict().values()
+        if torch.is_tensor(p) and p.is_floating_point()
+    )
+
+
+def _gradients_finite(model: torch.nn.Module) -> bool:
+    return all(
+        bool(torch.isfinite(p.grad).all())
+        for p in model.parameters()
+        if p.grad is not None
+    )
+
+
+def _atomic_replace(tmp: Path, path: Path) -> None:
+    try:
+        tmp.replace(path)  # atomic on local FS
+    except OSError:
+        # Google Drive FUSE on Colab occasionally rejects atomic replace over synced files.
+        import shutil
+
+        shutil.move(str(tmp), str(path))
+
+
 def _save_checkpoint(path: Path, **state: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     torch.save(state, tmp)
-    tmp.replace(path)  # atomic, so an interrupted save cannot corrupt the file
+    _atomic_replace(tmp, path)
+
+
+def _save_history(path: Path, history: list) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w") as handle:
+        json.dump(history, handle, indent=2)
+    _atomic_replace(tmp, path)
 
 
 def run(experiment, resume: bool = True) -> Dict[str, Any]:
@@ -294,6 +329,16 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
     silence_threshold = float(config.model.get("silence_threshold", 1.0e-6))
 
     history = []
+    hist_path = experiment.log_dir / "history.json"
+    if resume and start_epoch > 0 and hist_path.is_file():
+        try:
+            with open(hist_path) as handle:
+                prev = json.load(handle)
+            if isinstance(prev, list):
+                history = [h for h in prev if int(h.get("epoch", -1)) < start_epoch]
+        except Exception:
+            history = []
+    consecutive_nan_epochs = 0
     started = time.time()
 
     for epoch in range(start_epoch, training.epochs):
@@ -341,13 +386,41 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
                         prediction[scored:].float(), chunk_y[scored:].float()
                     )
 
+                if not torch.isfinite(loss):
+                    LOGGER.warning(
+                        "non-finite loss (%.4g) at epoch %d; skipping chunk",
+                        float(loss.detach()),
+                        epoch + 1,
+                    )
+                    optimizer.zero_grad(set_to_none=True)
+                    if recurrent:
+                        model.detach_hidden()
+                    continue
+
                 optimizer.zero_grad(set_to_none=True)
                 scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
                 if training.grad_clip:
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(
+                    grad_norm = torch.nn.utils.clip_grad_norm_(
                         model.parameters(), training.grad_clip
                     )
+                    grads_ok = bool(torch.isfinite(grad_norm))
+                else:
+                    grads_ok = _gradients_finite(model)
+
+                if not grads_ok:
+                    LOGGER.warning(
+                        "non-finite gradient at epoch %d; skipping step",
+                        epoch + 1,
+                    )
+                    if scaler.is_enabled():
+                        scaler.step(optimizer)
+                        scaler.update()
+                    optimizer.zero_grad(set_to_none=True)
+                    if recurrent:
+                        model.detach_hidden()
+                    continue
+
                 scaler.step(optimizer)
                 scaler.update()
 
@@ -359,22 +432,36 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
                 segment_loss += float(loss.detach())
                 steps += 1
 
-            epoch_loss += segment_loss / max(steps, 1)
-            batches += 1
+            if steps > 0:
+                epoch_loss += segment_loss / steps
+                batches += 1
 
-        train_loss = epoch_loss / max(batches, 1)
+        train_loss = epoch_loss / batches if batches > 0 else math.nan
+
+        if not _parameters_finite(model):
+            LOGGER.error(
+                "model parameters became non-finite at epoch %d; aborting to preserve checkpoints",
+                epoch + 1,
+            )
+            break
+
         val_loss = _validate(
             model, criterion, x_val, y_val, training, recurrent, device,
             silence_threshold, context,
         )
+        tracked = val_loss if x_val is not None else train_loss
         if training.scheduler == "plateau":
-            scheduler.step(val_loss if math.isfinite(val_loss) else train_loss)
+            if math.isfinite(tracked):
+                scheduler.step(tracked)
         else:
             scheduler.step()
 
         learning_rate = optimizer.param_groups[0]["lr"]
-        tracked = val_loss if math.isfinite(val_loss) else train_loss
-        improved = tracked < best_loss
+        improved = (
+            math.isfinite(tracked)
+            and tracked < best_loss
+            and _parameters_finite(model)
+        )
         if improved:
             best_loss = tracked
             _save_checkpoint(
@@ -385,7 +472,10 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
                 config=config.to_dict(),
             )
 
-        if (epoch + 1) % training.checkpoint_every == 0 or improved:
+        if (
+            ((epoch + 1) % training.checkpoint_every == 0 or improved)
+            and _parameters_finite(model)
+        ):
             _save_checkpoint(
                 experiment.last_checkpoint,
                 model=model.state_dict(),
@@ -406,6 +496,7 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
                 "lr": learning_rate,
             }
         )
+        _save_history(hist_path, history)
         LOGGER.info(
             "epoch %4d/%d  train %.6f  val %.6f  lr %.2e%s",
             epoch + 1,
@@ -416,22 +507,36 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
             "  *" if improved else "",
         )
 
-        if training.early_stopping_patience:
-            recent = [h["val"] for h in history[-training.early_stopping_patience :]]
-            if (
-                len(recent) == training.early_stopping_patience
-                and min(recent) > best_loss
+        if math.isnan(train_loss):
+            consecutive_nan_epochs += 1
+            if consecutive_nan_epochs >= 5:
+                LOGGER.error(
+                    "stopping early after %d consecutive epochs with no finite gradient steps",
+                    consecutive_nan_epochs,
+                )
+                break
+        else:
+            consecutive_nan_epochs = 0
+
+        if training.early_stopping_patience and math.isfinite(best_loss):
+            recent = [
+                h["val"] if x_val is not None else h["train"]
+                for h in history[-training.early_stopping_patience :]
+            ]
+            finite_recent = [v for v in recent if math.isfinite(v)]
+            if len(recent) == training.early_stopping_patience and (
+                not finite_recent or min(finite_recent) > best_loss
             ):
                 LOGGER.info("Early stopping: no improvement in %d epochs", len(recent))
                 break
 
     elapsed = time.time() - started
-    with open(experiment.log_dir / "history.json", "w") as handle:
-        json.dump(history, handle, indent=2)
+    _save_history(hist_path, history)
 
+    epochs_done = (int(history[-1]["epoch"]) + 1) if history else start_epoch
     LOGGER.info("Done in %.1f s, best loss %.6f", elapsed, best_loss)
     return {
-        "epochs": len(history) + start_epoch,
+        "epochs": epochs_done,
         "best_loss": best_loss,
         "seconds": round(elapsed, 1),
     }
