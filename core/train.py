@@ -349,6 +349,7 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
     started = time.time()
 
     for epoch in range(start_epoch, training.epochs):
+        ep_t0 = time.time()
         if training.random_offset:
             x_train, y_train = _segment(
                 x_train_raw,
@@ -360,7 +361,9 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
             )
         model.train()
         order = torch.randperm(x_train.shape[1], device=device)
-        epoch_loss, batches = 0.0, 0
+        epoch_loss, batches, skipped_nan = 0.0, 0, 0
+        total_batches = (len(order) + training.batch_size - 1) // training.batch_size
+        report_step = max(1, total_batches // 4)
 
         for start in range(0, len(order), training.batch_size):
             index = order[start : start + training.batch_size]
@@ -403,11 +406,7 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
                     )
 
                 if not torch.isfinite(loss):
-                    LOGGER.warning(
-                        "non-finite loss (%.4g) at epoch %d; skipping chunk",
-                        float(loss.detach()),
-                        epoch + 1,
-                    )
+                    skipped_nan += 1
                     optimizer.zero_grad(set_to_none=True)
                     if recurrent:
                         model.detach_hidden()
@@ -424,10 +423,7 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
                     if p.grad is not None
                 )
                 if not grads_finite:
-                    LOGGER.warning(
-                        "non-finite gradient at epoch %d; skipping optimizer step",
-                        epoch + 1,
-                    )
+                    skipped_nan += 1
                     optimizer.zero_grad(set_to_none=True)
                     scaler.update()
                     if recurrent:
@@ -453,6 +449,18 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
             if steps > 0:
                 epoch_loss += segment_loss / steps
                 batches += 1
+
+            batch_idx = (start // training.batch_size) + 1
+            if batch_idx % report_step == 0 and batch_idx < total_batches:
+                running = epoch_loss / max(batches, 1)
+                LOGGER.info(
+                    "  [ep %d/%d] batch %d/%d  loss %.5f",
+                    epoch + 1,
+                    training.epochs,
+                    batch_idx,
+                    total_batches,
+                    running,
+                )
 
         train_loss = epoch_loss / batches if batches > 0 else math.inf
         if ema is not None:
@@ -499,21 +507,42 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
                 **ckpt_extra,
             )
 
+        ep_secs = time.time() - ep_t0
+        done_eps = len(history) + 1
+        avg_ep_secs = (time.time() - started) / done_eps
+        rem_eps = max(0, training.epochs - (epoch + 1))
+        eta_min = (rem_eps * avg_ep_secs) / 60.0
+
         history.append(
             {
-                "epoch": epoch,
-                "train": train_loss,
-                "val": val_loss,
+                "epoch": epoch + 1,
+                "train": train_loss if math.isfinite(train_loss) else None,
+                "val": val_loss if math.isfinite(val_loss) else None,
+                "best": best_loss if math.isfinite(best_loss) else None,
                 "lr": learning_rate,
+                "seconds": round(ep_secs, 2),
+                "skipped_nan": skipped_nan,
             }
         )
+        # Persist history every epoch (atomically) so live Colab / UI charts can plot in real time.
+        hist_path = experiment.log_dir / "history.json"
+        hist_tmp = hist_path.with_suffix(".tmp")
+        with open(hist_tmp, "w") as handle:
+            json.dump(history, handle)
+        hist_tmp.replace(hist_path)
+
+        nan_note = f"  [skip_nan:{skipped_nan}]" if skipped_nan else ""
         LOGGER.info(
-            "epoch %4d/%d  train %.6f  val %.6f  lr %.2e%s",
+            "epoch %4d/%d  train %.6f  val %.6f  best %.6f  lr %.2e  %.1fs/ep  ETA %.0fm%s%s",
             epoch + 1,
             training.epochs,
             train_loss,
             val_loss,
+            best_loss,
             learning_rate,
+            ep_secs,
+            eta_min,
+            nan_note,
             "  *" if improved else "",
         )
 
