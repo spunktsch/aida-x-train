@@ -1,0 +1,125 @@
+{
+  "version": 1,
+  "model_config": {
+    "architecture": "wavenet",
+    "head_scale": 0.02,
+    "samplerate": 48000,
+    "layers": [
+      {
+        "input_size": 2,
+        "channels": 16,
+        "head_size": 8,
+        "kernel_size": 3,
+        "dilations": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          32,
+          64,
+          128,
+          256,
+          512
+        ],
+        "head_kernel_size": 1,
+        "head_bias": false,
+        "activation": "tanh"
+      },
+      {
+        "input_size": 16,
+        "channels": 8,
+        "head_size": 1,
+        "kernel_size": 3,
+        "dilations": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          32,
+          64,
+          128,
+          256,
+          512
+        ],
+        "head_kernel_size": 1,
+        "head_bias": true,
+        "activation": "tanh"
+      }
+    ],
+    "loss_functions": {
+      "esr": 0.75,
+      "dc": 0.25
+    },
+    "pre_filt": "awlp",
+    "normalization": false,
+    "align": false
+  },
+  "params": {
+    "n": 1,
+    "datasets": [
+      {
+        "input": "dataset/200623-tw40/input.wav",
+        "target": "dataset/200623-tw40/tw40-usa-clean-2.wav",
+        "params": {
+          "gain": 0.2
+        }
+      },
+      {
+        "input": "dataset/200623-tw40/input.wav",
+        "target": "dataset/200623-tw40/tw40-usa-clean-4.wav",
+        "params": {
+          "gain": 0.4
+        }
+      },
+      {
+        "input": "dataset/200623-tw40/input.wav",
+        "target": "dataset/200623-tw40/tw40-usa-clean-6.wav",
+        "params": {
+          "gain": 0.6
+        }
+      },
+      {
+        "input": "dataset/200623-tw40/input.wav",
+        "target": "dataset/200623-tw40/tw40-usa-clean-8.wav",
+        "params": {
+          "gain": 0.8
+        }
+      },
+      {
+        "input": "dataset/200623-tw40/input.wav",
+        "target": "dataset/200623-tw40/tw40-usa-clean-10.wav",
+        "params": {
+          "gain": 1.0
+        }
+      }
+    ],
+    "csv": "dataset/200623-tw40/input.csv"
+  },
+  "training": {
+    "epochs": 300,
+    "batch_size": 32,
+    "segment_length": 24000,
+    "warmup_length": 1000,
+    "context_windows": true,
+    "validation_metric": "esr",
+    "learning_rate": 0.005,
+    "scheduler": "plateau",
+    "scheduler_patience": 15,
+    "scheduler_factor": 0.5,
+    "min_learning_rate": 1e-06,
+    "grad_clip": 1.0,
+    "precision": "off",
+    "allow_tf32": true,
+    "early_stopping_patience": 90,
+    "seed": 42
+  },
+  "metadata": {
+    "name": "Egnater Tweaker 40 - USA Clean (WAVENET_A1)",
+    "gear_make": "Egnater",
+    "gear_model": "Tweaker 40 (USA)",
+    "tone_type": "Fender Tweed/Blackface American clean-to-drive",
+    "license": "CC BY-NC 4.0"
+  }
+}
