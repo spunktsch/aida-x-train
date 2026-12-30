@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "model_config": {
+    "model": "SimpleRNN",
+    "unit_type": "LSTM",
+    "hidden_size": 20,
+    "num_layers": 1,
+    "samplerate": 48000,
+    "loss_functions": {
+      "esr": 0.95,
+      "dc": 0.05
+    },
+    "pre_filt": "awlp",
+    "normalization": false,
+    "align": false,
+    "input_silence_threshold": 1e-07
+  },
+  "params": {
+    "n": 1,
+    "datasets": [
+      {
+        "input": "dataset/200623-tw40/input.wav",
+        "target": "dataset/200623-tw40/tw40-brit-hot-2.wav",
+        "params": {
+          "gain": 0.2
+        }
+      },
+      {
+        "input": "dataset/200623-tw40/input.wav",
+        "target": "dataset/200623-tw40/tw40-brit-hot-4.wav",
+        "params": {
+          "gain": 0.4
+        }
+      },
+      {
+        "input": "dataset/200623-tw40/input.wav",
+        "target": "dataset/200623-tw40/tw40-brit-hot-6.wav",
+        "params": {
+          "gain": 0.6
+        }
+      },
+      {
+        "input": "dataset/200623-tw40/input.wav",
+        "target": "dataset/200623-tw40/tw40-brit-hot-8.wav",
+        "params": {
+          "gain": 0.8
+        }
+      },
+      {
+        "input": "dataset/200623-tw40/input.wav",
+        "target": "dataset/200623-tw40/tw40-brit-hot-10.wav",
+        "params": {
+          "gain": 1.0
+        }
+      }
+    ],
+    "csv": "dataset/csv/tw40_hq.csv"
+  },
+  "training": {
+    "epochs": 250,
+    "batch_size": 64,
+    "segment_length": 24000,
+    "warmup_length": 1000,
+    "context_windows": true,
+    "tbptt_interval": 2048,
+    "validation_metric": "esr",
+    "learning_rate": 0.002,
+    "scheduler": "plateau",
+    "scheduler_patience": 12,
+    "scheduler_factor": 0.5,
+    "min_learning_rate": 1e-06,
+    "grad_clip": 1.0,
+    "precision": "off",
+    "allow_tf32": true,
+    "early_stopping_patience": 60,
+    "seed": 42
+  },
+  "metadata": {
+    "name": "Egnater Tweaker 40 - Brit Hot (LSTM20)",
+    "gear_make": "Egnater",
+    "gear_model": "Tweaker 40 (Brit)",
+    "tone_type": "Marshall Plexi/JCM British crunch",
+    "license": "CC BY-NC 4.0"
+  }
+}
