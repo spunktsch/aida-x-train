@@ -325,18 +325,22 @@ def normalize_parameters(raw_values: Sequence[float]) -> List[float]:
     return [round((float(v) - min_v) / span, 4) for v in raw_values]
 
 
+def _is_input_wav(path: Path) -> bool:
+    stem = path.stem.lower()
+    return (
+        stem == "input"
+        or stem.endswith("_input")
+        or stem.endswith("-input")
+        or stem.startswith("input_")
+        or stem.startswith("input-")
+    )
+
+
 def _find_input_wav(session_dir: Path) -> Optional[Path]:
     exact = session_dir / "input.wav"
     if exact.is_file():
         return exact
-    candidates = sorted(
-        p for p in session_dir.glob("*.wav")
-        if p.stem.lower() == "input"
-        or p.stem.lower().endswith("_input")
-        or p.stem.lower().endswith("-input")
-        or p.stem.lower().startswith("input_")
-        or p.stem.lower().startswith("input-")
-    )
+    candidates = sorted(p for p in session_dir.glob("*.wav") if _is_input_wav(p))
     return candidates[0] if candidates else None
 
 
@@ -398,7 +402,7 @@ def parse_session(
 
     target_wavs = sorted(
         p for p in session_dir.glob("*.wav")
-        if p.resolve() != input_wav.resolve()
+        if p.resolve() != input_wav.resolve() and not _is_input_wav(p)
     )
     if not target_wavs:
         print(f"  SKIP {session_dir}: found {input_wav.name} but no target .wav files.")
