@@ -26,6 +26,8 @@ recordings/
 *.npy
 runs/
 
-# Local virtual environments and pytest cache
+# Local virtual environments, OS junk, and pytest cache
 .venv/
+venv/
+.DS_Store
 .pytest_cache/
