@@ -1,0 +1,126 @@
+{
+  "version": 1,
+  "model_config": {
+    "architecture": "wavenet",
+    "head_scale": 0.02,
+    "samplerate": 48000,
+    "layers": [
+      {
+        "input_size": 2,
+        "channels": 16,
+        "head_size": 8,
+        "kernel_size": 3,
+        "dilations": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          32,
+          64,
+          128,
+          256,
+          512
+        ],
+        "head_kernel_size": 1,
+        "head_bias": false,
+        "activation": "tanh"
+      },
+      {
+        "input_size": 16,
+        "channels": 8,
+        "head_size": 1,
+        "kernel_size": 3,
+        "dilations": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          32,
+          64,
+          128,
+          256,
+          512
+        ],
+        "head_kernel_size": 1,
+        "head_bias": true,
+        "activation": "tanh"
+      }
+    ],
+    "loss_functions": {
+      "mse": 1.0,
+      "mrstft": 0.0005
+    },
+    "pre_filt": "none",
+    "normalization": false,
+    "align": true,
+    "input_silence_threshold": 1e-07
+  },
+  "params": {
+    "n": 1,
+    "datasets": [
+      {
+        "input": "dataset/150823-slx-deerinkstudios/input.wav",
+        "target": "dataset/150823-slx-deerinkstudios/JCM900-SLX-cabmdi-12.wav",
+        "params": {
+          "gain": 0.0
+        }
+      },
+      {
+        "input": "dataset/150823-slx-deerinkstudios/input.wav",
+        "target": "dataset/150823-slx-deerinkstudios/JCM900-SLX-cabmdi-135.wav",
+        "params": {
+          "gain": 0.25
+        }
+      },
+      {
+        "input": "dataset/150823-slx-deerinkstudios/input.wav",
+        "target": "dataset/150823-slx-deerinkstudios/JCM900-SLX-cabmdi-15.wav",
+        "params": {
+          "gain": 0.5
+        }
+      },
+      {
+        "input": "dataset/150823-slx-deerinkstudios/input.wav",
+        "target": "dataset/150823-slx-deerinkstudios/JCM900-SLX-cabmdi-165.wav",
+        "params": {
+          "gain": 0.75
+        }
+      },
+      {
+        "input": "dataset/150823-slx-deerinkstudios/input.wav",
+        "target": "dataset/150823-slx-deerinkstudios/JCM900-SLX-cabmdi-18.wav",
+        "params": {
+          "gain": 1.0
+        }
+      }
+    ],
+    "csv": "dataset/csv/slx_deerink_hq.csv"
+  },
+  "training": {
+    "epochs": 250,
+    "batch_size": 32,
+    "segment_length": 24000,
+    "warmup_length": 1000,
+    "context_windows": true,
+    "validation_metric": "esr",
+    "learning_rate": 0.004,
+    "scheduler": "plateau",
+    "scheduler_patience": 15,
+    "scheduler_factor": 0.5,
+    "min_learning_rate": 1e-06,
+    "grad_clip": 1.0,
+    "precision": "off",
+    "allow_tf32": true,
+    "early_stopping_patience": 90,
+    "seed": 42
+  },
+  "metadata": {
+    "name": "Marshall JCM900 SL-X - Deer Ink Studios (WAVENET_A1)",
+    "gear_make": "Marshall",
+    "gear_model": "JCM900 SL-X (Gain 12-18)",
+    "tone_type": "High-gain British tube rock & metal",
+    "license": "CC BY-NC 4.0"
+  }
+}
