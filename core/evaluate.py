@@ -197,50 +197,116 @@ def run(
     raw_esr = esr(predicted, y)
     raw_dc = dc_error(predicted, y)
 
-    # Evaluate per-region ESR from CSV if available
+    # Evaluate per-region (custom audio) or per-piece (prepared split) ESR.
     active_csv = csv_path or config.params.csv
-    if active_csv and Path(active_csv).is_file():
-        import csv as _csv
-        rows = []
-        with open(active_csv, newline="", encoding="utf-8-sig") as h:
-            reader = _csv.reader(h)
-            next(reader, None)
-            for row in reader:
-                if len(row) >= 4 and row[2].strip().isdigit():
-                    rows.append(row)
+    if custom_input and custom_target:
+        if active_csv and Path(active_csv).is_file():
+            import csv as _csv
+            rows = []
+            with open(active_csv, newline="", encoding="utf-8-sig") as h:
+                reader = _csv.reader(h)
+                next(reader, None)
+                for row in reader:
+                    if len(row) >= 4 and row[2].strip().isdigit():
+                        rows.append(row)
 
-        ref_sr = samplerate
-        for r in rows:
-            if r[1].strip().lower() == "samplerate":
-                ref_sr = int(r[3])
-                break
+            ref_sr = samplerate
+            for r in rows:
+                if r[1].strip().lower() == "samplerate":
+                    ref_sr = int(r[3])
+                    break
 
-        scale = float(samplerate) / float(ref_sr)
-        sig_len = len(predicted)
+            scale = float(samplerate) / float(ref_sr)
+            sig_len = len(predicted)
 
-        for r in rows:
-            r_name = r[1].strip()
-            # Skip annotations
-            if r_name.lower() in ("samplerate", "blips", "noise", "end") or r_name.endswith("_"):
-                continue
-            r_start = int(int(r[2]) * scale)
-            r_end = int(int(r[3]) * scale)
-            if r_start < sig_len and r_end > r_start:
-                c_end = min(r_end, sig_len)
-                p_c = predicted[r_start:c_end]
-                y_c = y[r_start:c_end]
+            for r in rows:
+                r_name = r[1].strip()
+                # Skip annotations
+                if r_name.lower() in ("samplerate", "blips", "noise", "end") or r_name.endswith("_"):
+                    continue
+                r_start = int(int(r[2]) * scale)
+                r_end = int(int(r[3]) * scale)
+                if r_start < sig_len and r_end > r_start:
+                    c_end = min(r_end, sig_len)
+                    p_c = predicted[r_start:c_end]
+                    y_c = y[r_start:c_end]
+                    c_esr = esr(p_c, y_c)
+                    c_snr = snr_db(c_esr)
+                    c_sec = (c_end - r_start) / samplerate
+                    chunks_results.append({
+                        "name": r_name,
+                        "seconds": round(c_sec, 2),
+                        "esr": c_esr,
+                        "snr_db": c_snr,
+                    })
+
+            # Sort chunks from lowest ESR (best performance) to highest ESR
+            chunks_results.sort(key=lambda item: item["esr"])
+    else:
+        split_pieces = manifest.get("pieces", {}).get(split) or []
+        if split_pieces and sum(split_pieces) == len(predicted):
+            region_names = []
+            if active_csv and Path(active_csv).is_file():
+                import csv as _csv
+                from .dataset.prepare import _SPLIT_COLOURS, _split_from_name
+
+                csv_rows = []
+                with open(active_csv, newline="", encoding="utf-8-sig") as h:
+                    reader = _csv.reader(h)
+                    next(reader, None)
+                    for row in reader:
+                        if len(row) >= 4 and row[2].strip().isdigit():
+                            csv_rows.append(row)
+
+                for row in csv_rows:
+                    mapped = _split_from_name(row[1])
+                    if mapped == split or (mapped == "val+test" and split in ("val", "test")):
+                        region_names.append(row[1].strip())
+                if not region_names:
+                    for row in csv_rows:
+                        colour = row[5].strip().upper() if len(row) > 5 else ""
+                        if _SPLIT_COLOURS.get(colour) == split:
+                            region_names.append(row[1].strip() or split)
+
+            datasets = config.params.datasets
+            per_ds = (
+                len(split_pieces) // len(datasets)
+                if datasets and len(split_pieces) % len(datasets) == 0
+                else 0
+            )
+            offset = 0
+            for idx, size in enumerate(split_pieces):
+                if size <= 0:
+                    continue
+                if per_ds:
+                    ds = datasets[idx // per_ds]
+                    part = idx % per_ds
+                    base = Path(ds.target).stem
+                    if len(region_names) == per_ds:
+                        label = f"{base} [{region_names[part]}]"
+                    elif per_ds > 1:
+                        label = f"{base} [{split}#{part}]"
+                    else:
+                        label = base
+                    if ds.params:
+                        p_str = ", ".join(f"{k}={v}" for k, v in ds.params.items())
+                        label = f"{label} ({p_str})"
+                else:
+                    label = f"{split}[{idx}]"
+
+                p_c = predicted[offset : offset + size]
+                y_c = y[offset : offset + size]
                 c_esr = esr(p_c, y_c)
                 c_snr = snr_db(c_esr)
-                c_sec = (c_end - r_start) / samplerate
                 chunks_results.append({
-                    "name": r_name,
-                    "seconds": round(c_sec, 2),
+                    "name": label,
+                    "seconds": round(size / samplerate, 2),
                     "esr": c_esr,
                     "snr_db": c_snr,
                 })
+                offset += size
 
-        # Sort chunks from lowest ESR (best performance) to highest ESR
-        chunks_results.sort(key=lambda item: item["esr"])
+            chunks_results.sort(key=lambda item: item["esr"])
 
     # The same quantity the training loss sees, for continuity with the logs.
     criterion = losses.build(config.model, samplerate=config.samplerate).to(device)
