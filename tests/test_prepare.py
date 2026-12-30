@@ -287,12 +287,11 @@ class TestCsvGuidedAlignment:
 
         y_aligned = align(x, y, 48000, blip_region=blips, noise_region=noise)
         assert len(y_aligned) == len(x)
-        # Verify CAUSAL_MARGIN == 2 is preserved: aligned blip lags input blip by CAUSAL_MARGIN
-        #Wait: target was shifted left by delay = true_delay + CAUSAL_MARGIN, so blip in y_aligned
-        # sits at bx - CAUSAL_MARGIN (i.e. target at t responds to input at t - CAUSAL_MARGIN).
-        # Let's check exact sample index of peak near bx:
+        # Verify CAUSAL_MARGIN >= 2 is preserved: target is shifted left by
+        # true_delay - CAUSAL_MARGIN, so the aligned blip sits at bx + CAUSAL_MARGIN
+        # (target lags input by CAUSAL_MARGIN samples — strictly causal).
         peak_idx = int(np.argmax(np.abs(y_aligned[bx - 10 : bx + 10]))) + (bx - 10)
-        assert bx - peak_idx == CAUSAL_MARGIN
+        assert peak_idx - bx == CAUSAL_MARGIN
         assert CAUSAL_MARGIN >= 2
 
     def test_nam_v3_acausal_pair_rejected(self):
@@ -307,7 +306,7 @@ class TestCsvGuidedAlignment:
         y_aligned = align(x, y, 44100, blip_region=blips, noise_region=noise)
         bx = int(10.5 * 44100)
         peak_idx = int(np.argmax(np.abs(y_aligned[bx - 10 : bx + 10]))) + (bx - 10)
-        assert abs((bx - peak_idx) - CAUSAL_MARGIN) <= 1
+        assert abs((peak_idx - bx) - CAUSAL_MARGIN) <= 1
 
     def test_custom_csv_with_blips_but_no_noise_region(self, tmp_path: Path):
         sr = 48000
@@ -339,7 +338,7 @@ class TestCsvGuidedAlignment:
         assert find_blip(x, sr, blip_region=blips, noise_region=noise) == blip_pos
         y_aligned = align(x, y, sr, blip_region=blips, noise_region=noise)
         peak_idx = int(np.argmax(np.abs(y_aligned[blip_pos - 10 : blip_pos + 10]))) + (blip_pos - 10)
-        assert blip_pos - peak_idx == CAUSAL_MARGIN
+        assert peak_idx - blip_pos == CAUSAL_MARGIN
 
     def test_prepare_run_preserves_join_boundaries_and_explicit_param_order(self, tmp_path: Path):
         """End-to-end prepare.run() with CSV blips + 2 non-alphabetical params + 2 train pieces."""

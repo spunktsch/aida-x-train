@@ -289,34 +289,42 @@ def align(
             polarity_str,
         )
 
-    # Apply the causal margin before the user offset so that the target always
-    # lags the input by at least CAUSAL_MARGIN samples.
-    delay = refined + CAUSAL_MARGIN - offset
-
-    if delay < 0:
-        if coarse + CAUSAL_MARGIN - offset >= 0:
+    if refined < 0:
+        if coarse >= 0:
             LOGGER.warning(
-                "  refined delay %d would make target acausal (%d samples); "
-                "falling back to coarse blip estimate %d",
+                "  refined delay %d is negative; falling back to coarse blip estimate %d",
                 refined,
-                delay,
                 coarse,
             )
             refined = coarse
-            delay = refined + CAUSAL_MARGIN - offset
         else:
             # The target cannot genuinely precede the input: a real device is
             # causal. A negative value here means the recording pair is mismatched
             # or the blip is absent; the model cannot be trained on acausal data.
             raise PrepareError(
-                f"estimated delay is negative ({delay} samples after causal margin "
-                f"of {CAUSAL_MARGIN}), which would make the target precede the input; "
-                "check that the recordings are a matching pair and both contain the "
-                "alignment blip"
+                f"estimated delay is negative ({refined} samples), which would make "
+                "the target precede the input; check that the recordings are a matching "
+                "pair and both contain the alignment blip"
             )
 
+    # Subtract CAUSAL_MARGIN from the left-shift so that the aligned target
+    # still lags the input by at least CAUSAL_MARGIN samples (strict causality).
+    # Positive `offset` also reduces the left-shift, leaving more lag.
+    delay = refined - CAUSAL_MARGIN - offset
+
     if delay == 0:
-        return target_signal
+        return target_signal[: len(input_signal)]
+
+    if delay < 0:
+        pad = -delay
+        kept = target_signal[: max(0, len(input_signal) - pad)]
+        return np.concatenate(
+            [
+                np.zeros(min(pad, len(input_signal)), np.float32),
+                kept,
+                np.zeros(max(0, len(input_signal) - pad - len(kept)), np.float32),
+            ]
+        )
 
     shifted = target_signal[delay : delay + len(input_signal)]
     return np.concatenate(
