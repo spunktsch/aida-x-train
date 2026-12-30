@@ -415,8 +415,25 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
 
                 optimizer.zero_grad(set_to_none=True)
                 scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                # Catch NaN/Inf gradients (e.g. from MRSTFT sqrt(0) bins) BEFORE
+                # optimizer.step() so weights and EMA can never be poisoned.
+                grads_finite = all(
+                    torch.isfinite(p.grad).all()
+                    for p in model.parameters()
+                    if p.grad is not None
+                )
+                if not grads_finite:
+                    LOGGER.warning(
+                        "non-finite gradient at epoch %d; skipping optimizer step",
+                        epoch + 1,
+                    )
+                    optimizer.zero_grad(set_to_none=True)
+                    scaler.update()
+                    if recurrent:
+                        model.detach_hidden()
+                    continue
                 if training.grad_clip:
-                    scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(
                         model.parameters(), training.grad_clip
                     )
@@ -433,10 +450,11 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
                 segment_loss += float(loss.detach())
                 steps += 1
 
-            epoch_loss += segment_loss / max(steps, 1)
-            batches += 1
+            if steps > 0:
+                epoch_loss += segment_loss / steps
+                batches += 1
 
-        train_loss = epoch_loss / max(batches, 1)
+        train_loss = epoch_loss / batches if batches > 0 else math.inf
         if ema is not None:
             ema.apply_to(model)
         val_loss = _validate(
@@ -450,7 +468,10 @@ def run(experiment, resume: bool = True) -> Dict[str, Any]:
 
         learning_rate = optimizer.param_groups[0]["lr"]
         tracked = val_loss if math.isfinite(val_loss) else train_loss
-        improved = tracked < best_loss
+        weights_finite = all(
+            torch.isfinite(v).all() for v in model.state_dict().values()
+        )
+        improved = math.isfinite(tracked) and weights_finite and tracked < best_loss
         if improved:
             best_loss = tracked
             _save_checkpoint(
