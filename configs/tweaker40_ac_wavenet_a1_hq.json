@@ -49,12 +49,13 @@
       }
     ],
     "loss_functions": {
-      "esr": 0.75,
-      "dc": 0.25
+      "mse": 1.0,
+      "mrstft": 0.0005
     },
-    "pre_filt": "awlp",
+    "pre_filt": "none",
     "normalization": false,
-    "align": false
+    "align": false,
+    "input_silence_threshold": 1e-07
   },
   "params": {
     "n": 1,
@@ -95,7 +96,7 @@
         }
       }
     ],
-    "csv": "dataset/200623-tw40/input.csv"
+    "csv": "dataset/csv/tw40_hq.csv"
   },
   "training": {
     "epochs": 300,
@@ -104,7 +105,7 @@
     "warmup_length": 1000,
     "context_windows": true,
     "validation_metric": "esr",
-    "learning_rate": 0.005,
+    "learning_rate": 0.004,
     "scheduler": "plateau",
     "scheduler_patience": 15,
     "scheduler_factor": 0.5,

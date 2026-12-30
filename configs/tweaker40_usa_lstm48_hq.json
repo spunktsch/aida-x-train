@@ -12,7 +12,8 @@
     },
     "pre_filt": "awlp",
     "normalization": false,
-    "align": false
+    "align": false,
+    "input_silence_threshold": 1e-07
   },
   "params": {
     "n": 1,
@@ -53,7 +54,7 @@
         }
       }
     ],
-    "csv": "dataset/200623-tw40/input.csv"
+    "csv": "dataset/csv/tw40_hq.csv"
   },
   "training": {
     "epochs": 400,
