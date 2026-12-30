@@ -227,6 +227,20 @@ def _refine_delay(
 
     # Pick whichever candidate is closer to the coarse blip estimate.
     delta = delta_pos if abs(delta_pos) <= abs(delta_neg) else delta_neg
+
+    # Reject false correlation latch onto a musical fundamental period if it
+    # drifts >4 samples away or would cause an acausal target delay (upstream
+    # AidaDSP/aida-x-train af80959).
+    max_drift = 4
+    if abs(delta) > max_drift or (coarse + delta) < CAUSAL_MARGIN:
+        LOGGER.info(
+            "  xcorr delta %d exceeds max blip drift (+/-%d); keeping deterministic coarse blip %d",
+            delta,
+            max_drift,
+            coarse,
+        )
+        return coarse
+
     return coarse + delta
 
 
@@ -280,15 +294,26 @@ def align(
     delay = refined + CAUSAL_MARGIN - offset
 
     if delay < 0:
-        # The target cannot genuinely precede the input: a real device is
-        # causal. A negative value here means the recording pair is mismatched
-        # or the blip is absent; the model cannot be trained on acausal data.
-        raise PrepareError(
-            f"estimated delay is negative ({delay} samples after causal margin "
-            f"of {CAUSAL_MARGIN}), which would make the target precede the input; "
-            "check that the recordings are a matching pair and both contain the "
-            "alignment blip"
-        )
+        if coarse + CAUSAL_MARGIN - offset >= 0:
+            LOGGER.warning(
+                "  refined delay %d would make target acausal (%d samples); "
+                "falling back to coarse blip estimate %d",
+                refined,
+                delay,
+                coarse,
+            )
+            refined = coarse
+            delay = refined + CAUSAL_MARGIN - offset
+        else:
+            # The target cannot genuinely precede the input: a real device is
+            # causal. A negative value here means the recording pair is mismatched
+            # or the blip is absent; the model cannot be trained on acausal data.
+            raise PrepareError(
+                f"estimated delay is negative ({delay} samples after causal margin "
+                f"of {CAUSAL_MARGIN}), which would make the target precede the input; "
+                "check that the recordings are a matching pair and both contain the "
+                "alignment blip"
+            )
 
     if delay == 0:
         return target_signal
