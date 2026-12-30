@@ -161,6 +161,39 @@ def test_evaluate_split_slices_by_manifest_pieces_not_raw_csv_offsets(tmp_path):
     assert all(math.isfinite(ch["esr"]) for ch in result["chunks"])
 
 
+def test_input_silence_gate_masks_silent_input_high_gain_noise_chunks(tmp_path, monkeypatch):
+    """Per-segment input_silence_threshold excludes silent-input chunks with noisy targets."""
+    from core import losses, train
+
+    cfg = dict(TINY_LSTM, input_silence_threshold=1e-4)
+    exp = make_experiment(tmp_path, cfg, {"epochs": 1, "batch_size": 4})
+
+    # Zero out the first half of x_train while leaving y_train noisy (above target silence_threshold).
+    x_tr = np.load(exp.dataset_dir / "x_train.npy")
+    y_tr = np.load(exp.dataset_dir / "y_train.npy")
+    x_tr[:3000] = 0.0
+    y_tr[:3000] = 0.05  # noise far above target silence_threshold (1e-6)
+    np.save(exp.dataset_dir / "x_train.npy", x_tr)
+    np.save(exp.dataset_dir / "y_train.npy", y_tr)
+
+    seen_batches = []
+    real_build = losses.build
+
+    class SpyLoss(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+
+        def compute(self, pred, tgt):
+            seen_batches.append(int(pred.shape[1]))
+            return self.inner.compute(pred, tgt)
+
+    monkeypatch.setattr(losses, "build", lambda *a, **kw: SpyLoss(real_build(*a, **kw)))
+    summary = train.run(exp, resume=False)
+    assert math.isfinite(summary["best_loss"])
+    assert seen_batches and any(b < 4 for b in seen_batches)
+
+
 @pytest.mark.parametrize(
     "cfg_name",
     [
@@ -176,8 +209,36 @@ def test_tweaker40_configs_match_upstream_recipe(cfg_name):
     from core import config
 
     cfg = config.load(pathlib.Path("configs") / cfg_name)
-    assert cfg.model["loss_functions"] == {"esr": 0.75, "dc": 0.25}
-    assert cfg.model["pre_filt"] == "awlp"
     assert cfg.model["align"] is False
+    assert cfg.model["input_silence_threshold"] == pytest.approx(1e-7)
+    assert cfg.params.csv == "dataset/csv/tw40_hq.csv"
+    assert cfg.training.scheduler == "plateau"
+    assert cfg.training.validation_metric == "esr"
+    if "wavenet" in cfg_name:
+        assert cfg.model["loss_functions"] == {"mse": 1.0, "mrstft": 0.0005}
+        assert cfg.model["pre_filt"] == "none"
+    elif "brit" in cfg_name:
+        assert cfg.model["loss_functions"] == {"esr": 0.95, "dc": 0.05}
+        assert cfg.model["pre_filt"] == "awlp"
+    else:
+        assert cfg.model["loss_functions"] == {"esr": 0.75, "dc": 0.25}
+        assert cfg.model["pre_filt"] == "awlp"
+
+
+@pytest.mark.parametrize(
+    "cfg_name",
+    [
+        "slx_deerink_lstm48_hq.json",
+        "slx_deerink_wavenet_a1_hq.json",
+    ],
+)
+def test_slx_deerink_configs_match_recipe(cfg_name):
+    from core import config
+
+    cfg = config.load(pathlib.Path("configs") / cfg_name)
+    assert cfg.model["align"] is True
+    assert cfg.model["input_silence_threshold"] == pytest.approx(1e-7)
+    assert cfg.params.csv == "dataset/csv/slx_deerink_hq.csv"
+    assert cfg.training.epochs == 250
     assert cfg.training.scheduler == "plateau"
     assert cfg.training.validation_metric == "esr"
