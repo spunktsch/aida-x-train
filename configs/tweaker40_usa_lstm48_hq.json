@@ -57,14 +57,14 @@
     "csv": "dataset/200623-tw40/input.csv"
   },
   "training": {
-    "epochs": 500,
-    "batch_size": 16,
+    "epochs": 250,
+    "batch_size": 64,
     "segment_length": 24000,
     "warmup_length": 1536,
     "context_windows": true,
     "tbptt_interval": 2048,
     "validation_metric": "esr",
-    "learning_rate": 0.0025,
+    "learning_rate": 0.003,
     "scheduler": "cosine",
     "min_learning_rate": 1e-05,
     "random_offset": true,
@@ -73,7 +73,7 @@
     "grad_clip": 1.0,
     "precision": "off",
     "allow_tf32": true,
-    "early_stopping_patience": 60,
+    "early_stopping_patience": 45,
     "seed": 42
   },
   "metadata": {
