@@ -25,6 +25,8 @@ recordings/
 *.wav
 *.npy
 runs/
+ready/
+configs/auto/
 
 # Local virtual environments, OS junk, and pytest cache
 .venv/
