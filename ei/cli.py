@@ -6,22 +6,24 @@ experiment config, without touching the Studio UI.
 
 Usage:
     export EI_STUDIO_API_KEY=<project api key>
-    export EI_PROJECT_ID=836188
 
     # Full pipeline from a config
-    python3 -m ei.cli run --config configs/snapshot_lstm16_1.json
+    python3 -m ei.cli run --config configs/snapshot_lstm16_1.json --experiment runs/my_experiment
 
     # Or step by step
-    python3 -m ei.cli configure-dsp  --config configs/snapshot_lstm16_1.json
-    python3 -m ei.cli prepare        --config configs/snapshot_lstm16_1.json --experiment runs/my_experiment
-    python3 -m ei.cli upload         --experiment runs/my_experiment
-    python3 -m ei.cli train          --config configs/snapshot_lstm16_1.json
-    python3 -m ei.cli status         --job-id <id>
-    python3 -m ei.cli download       --experiment runs/my_experiment
+    python3 -m ei.cli configure-impulse --config configs/snapshot_lstm16_1.json
+    python3 -m ei.cli prepare           --config configs/snapshot_lstm16_1.json --experiment runs/my_experiment
+    python3 -m ei.cli upload            --experiment runs/my_experiment
+    python3 -m ei.cli generate-features
+    python3 -m ei.cli train             --config configs/snapshot_lstm16_1.json
+    python3 -m ei.cli status            --job-id <id> --poll
+    python3 -m ei.cli download          --experiment runs/my_experiment
 
 Environment variables:
-    EI_STUDIO_API_KEY   project-level API key (required)
-    EI_PROJECT_ID       numeric project ID (required)
+    EI_STUDIO_API_KEY   project API key (required). The project is derived from it.
+    EI_HMAC_KEY         optional. When set, uploads are signed with it so Studio shows
+                        them as verified; otherwise they are uploaded unsigned.
+    EI_PROJECT_ID       optional sanity check. When set it must match the key's project.
     EI_DSP_BLOCK_ID     Raw Data DSP block ID (default: auto-detected)
     EI_LEARN_BLOCK_ID   custom learn block ID (default: auto-detected)
 """
@@ -29,15 +31,18 @@ Environment variables:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import logging
 import os
+import re
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 
@@ -112,19 +117,25 @@ def _api_key() -> str:
 
 
 def _hmac_key() -> Optional[str]:
-    """Returns the HMAC key for signing ingestion payloads, or None if not set.
-    Set EI_HMAC_KEY to the value created via POST /api/{pid}/hmackeys.
-    Without it uploads will be rejected by the ingestion API.
+    """Returns the HMAC key for signing uploads, or None to upload unsigned.
+
+    Signing is optional: the ingestion API stores unsigned samples (alg "none") and they
+    train like any other. A signature only lets Studio mark the sample as verified.
     """
     return os.environ.get("EI_HMAC_KEY") or None
 
 
-def _sign_payload(payload: Dict, hmac_key: str) -> Dict:
-    """Signs an EI Data Acquisition JSON payload with HMAC-SHA256."""
+def _sign_payload(payload: Dict, hmac_key: Optional[str]) -> Dict:
+    """Signs an EI Data Acquisition payload with HMAC-SHA256, or marks it unsigned."""
     import hmac as _hmac
     import hashlib
     import time
     payload["protected"]["iat"] = int(time.time())
+    if not hmac_key:
+        payload["protected"]["alg"] = "none"
+        payload["signature"] = "00"
+        return payload
+    payload["protected"]["alg"] = "HS256"
     payload["signature"] = "0" * 64
     sig = _hmac.new(hmac_key.encode(), json.dumps(payload).encode(),
                     hashlib.sha256).hexdigest()
@@ -132,10 +143,31 @@ def _sign_payload(payload: Dict, hmac_key: str) -> Dict:
     return payload
 
 
+_PROJECT_CACHE: Dict[str, str] = {}
+
+
 def _project_id() -> str:
-    pid = os.environ.get("EI_PROJECT_ID", "")
-    if not pid:
-        raise SystemExit("EI_PROJECT_ID not set")
+    """The project this API key belongs to, asked from Edge Impulse.
+
+    A project API key is bound to one project, so there is nothing for the user to
+    enter. EI_PROJECT_ID, when set, is only checked against it: a mismatch means the key
+    belongs to another project than the one the user thinks they are working on.
+    """
+    key = _api_key()
+    if key not in _PROJECT_CACHE:
+        try:
+            info = _get(_url("getCurrentApiKeyInfo"))
+        except urllib.error.HTTPError as e:
+            raise SystemExit(f"Edge Impulse rejected EI_STUDIO_API_KEY (HTTP {e.code}). "
+                             f"Check that it is a project API key and has not been revoked.")
+        if not info.get("success") or "projectId" not in info:
+            raise SystemExit(f"Could not read the project of this API key: {info.get('error', info)}")
+        _PROJECT_CACHE[key] = str(info["projectId"])
+    pid = _PROJECT_CACHE[key]
+    expected = os.environ.get("EI_PROJECT_ID", "")
+    if expected and expected != pid:
+        raise SystemExit(f"EI_PROJECT_ID={expected} but EI_STUDIO_API_KEY belongs to project "
+                         f"{pid}. Unset EI_PROJECT_ID or use the key of project {expected}.")
     return pid
 
 
@@ -222,6 +254,15 @@ def _load_config(path: str) -> Dict:
     return cfg
 
 
+def _config_samplerate(cfg: Dict) -> int:
+    """The config's sample rate. A config without one is an error: no rate is ever assumed."""
+    rate = cfg.get("model_config", {}).get("samplerate")
+    if not rate:
+        raise SystemExit("model_config.samplerate is missing from the config. Set it (for example "
+                         "48000); the trainer never assumes a rate.")
+    return int(rate)
+
+
 def _config_to_custom_params(cfg: Dict) -> Dict[str, str]:
     """Converts an ExperimentConfig to EI customParameters (all strings)."""
     mc = cfg["model_config"]
@@ -231,10 +272,13 @@ def _config_to_custom_params(cfg: Dict) -> Dict[str, str]:
         "model-type":      str(mc.get("unit_type", "LSTM")),
         "hidden-size":     str(mc.get("hidden_size", 16)),
         "n-layers":        str(mc.get("num_layers", 1)),
-        "esr-weight":      str(mc.get("loss_functions", {}).get("esr", 0.75)),
-        "dc-weight":       str(mc.get("loss_functions", {}).get("dc", 0.25)),
+        "esr-weight":      str(mc.get("loss_functions", {}).get("esr", 0 if mc.get("loss_functions") else 0.75)),
+        "dc-weight":       str(mc.get("loss_functions", {}).get("dc", 0 if mc.get("loss_functions") else 0.25)),
+        "mse-weight":      str(mc.get("loss_functions", {}).get("mse", 0)),
+        "mrstft-weight":   str(mc.get("loss_functions", {}).get("mrstft", 0)),
         "pre-filt":        str(mc.get("pre_filt", "awlp")),
-        "samplerate":      str(mc.get("samplerate", 48000)),
+        "pre-filt-lpf-hz": str(mc.get("pre_filt_lpf_hz") or 0),
+        "samplerate":      str(_config_samplerate(cfg)),
         "normalization":           "1" if mc.get("normalization") else "0",
         "epochs":                  str(tr.get("epochs", 400)),
         "learning-rate":           str(tr.get("learning_rate", 5e-3)),
@@ -245,6 +289,7 @@ def _config_to_custom_params(cfg: Dict) -> Dict[str, str]:
         "warmup-length":   str(tr.get("warmup_length", 1000)),
         "tbptt-interval":  str(tr.get("tbptt_interval", 2048)),
         "n-params":        str(pa.get("n", 0)),
+        "schema-version":  _shipped_schema_version(),
     }
 
 
@@ -258,25 +303,159 @@ def _axes_from_config(cfg: Dict):
 # ---------------------------------------------------------------------------
 # Commands
 
-def cmd_configure_dsp(args):
-    """Checks DSP block and reports expected axes for this config.
+_PARAMETERS_JSON = Path(__file__).parent / "parameters.json"
 
-    For the Raw Data block type the axes are determined by the data you upload,
-    not by a server-side config call. This command fetches the current block
-    state and prints what axes the uploaded data should have.
+
+def _shipped_parameters() -> Dict:
+    """The block definition shipped with this release (ei/parameters.json)."""
+    with open(_PARAMETERS_JSON) as f:
+        return json.load(f)
+
+
+def _shipped_schema_version() -> str:
+    """Release the shipped parameter list belongs to (the value of its schema-version item)."""
+    for item in _shipped_parameters()["parameters"]:
+        if item["param"] == "schema-version":
+            return str(item["value"])
+    return ""
+
+
+def _declared_block(pid: str, learn_id: int) -> Optional[Dict]:
+    """The custom block the project's learn block uses, as the PROJECT sees it.
+
+    The project API key cannot read the block object itself (that needs a login), but
+    `GET training/keras/{id}` lists, for the block the learn block selected, the
+    parameters it declares. Edge Impulse passes a block only the parameters it declares.
     """
-    cfg = _load_config(args.config)
+    keras = _get(_url("getKeras", project_id=pid, learn_id=learn_id))
+    selected = [layer.get("organizationModelId") for layer in keras.get("visualLayers", [])
+                if layer.get("type") == "transfer_organization"]
+    for model in keras.get("transferLearningModels", []):
+        if model.get("organizationModelId") in selected:
+            return model
+    return None
+
+
+def _compare_block(block: Optional[Dict]):
+    """Compares a project's declared block with ei/parameters.json.
+
+    Returns (errors, warnings). Errors make training run with defaults or fail, warnings do
+    not. Only what the API exposes can be compared: names, types and labels. The option
+    lists of select parameters and the block's own default values are not readable.
+    """
+    shipped = _shipped_parameters()
+    want = {p["param"]: p for p in shipped["parameters"]}
+    if block is None:
+        return ["the project's learn block has no custom AIDA-X block selected; open the impulse "
+                "in Studio, pick the AIDA-X custom block and save"], []
+    have = {p["param"]: p for p in block.get("customParameters", [])}
+    errors, warnings = [], []
+    missing, extra = sorted(set(want) - set(have)), sorted(set(have) - set(want))
+    if missing:
+        errors.append("the block does not declare: " + ", ".join(missing) +
+                      " (Edge Impulse would not pass them to the training job)")
+    if extra:
+        errors.append("the block declares parameters this release does not know: " + ", ".join(extra))
+    for name in sorted(set(want) & set(have)):
+        if want[name]["type"] != have[name].get("type"):
+            errors.append(f"{name}: type is {have[name].get('type')!r}, expected {want[name]['type']!r}")
+        elif want[name]["name"] != have[name].get("name"):
+            warnings.append(f"{name}: label is {have[name].get('name')!r}, expected {want[name]['name']!r}")
+    if bool(block.get("indRequiresGpu")) != bool(shipped["info"].get("indRequiresGpu")):
+        warnings.append(f"block 'requires GPU' is {block.get('indRequiresGpu')}, "
+                        f"expected {shipped['info'].get('indRequiresGpu')}")
+    return errors, warnings
+
+
+_FIX_BLOCK = (
+    "Fix: the block's parameter list lives in the custom block (Studio > your profile > Custom blocks), "
+    "not in the project. Either the block owner pastes the `parameters` array of ei/parameters.json "
+    "there, or you re-clone the maintained project. A project API key cannot change the block."
+)
+
+
+def _check_project(cfg: Optional[Dict]) -> bool:
+    """Prints a report for the key's project and returns True when training is safe."""
     pid = _project_id()
-    dsp_id = _find_dsp_block(pid)
-    axes = _axes_from_config(cfg)
-    result = _get(_url("getDspConfig", project_id=pid, dsp_id=dsp_id))
-    current_axes = result.get("dsp", {}).get("inputAxes", [])
-    print(f"DSP block {dsp_id} current axes : {current_axes}")
-    print(f"Config expects axes             : {axes}")
-    if current_axes and current_axes != axes:
-        print("Axes differ — uploading new data will update them after feature regeneration.")
+    print(f"Project {pid}")
+    ok = True
+
+    impulse = _get(_url("getImpulse", project_id=pid)).get("impulse", {})
+    learn = impulse.get("learnBlocks", [])
+    if not learn:
+        print("  [FAIL] the impulse has no learn block. Clone the AIDA-X reference project: https://studio.edgeimpulse.com/public/836188/live")
+        return False
+    learn_id = int(os.environ.get("EI_LEARN_BLOCK_ID") or learn[0]["id"])
+    block = _declared_block(pid, learn_id)
+    errors, warnings = _compare_block(block)
+    name = (block or {}).get("name", "(none)")
+    print(f"  learn block {learn_id}: custom block {name!r}, repo {(block or {}).get('repositoryUrl')}")
+    for line in errors:
+        print(f"  [FAIL] {line}")
+        ok = False
+    for line in warnings:
+        print(f"  [warn] {line}")
+    if errors:
+        print("  " + _FIX_BLOCK)
     else:
-        print("Axes match.")
+        print(f"  [ ok ] block declares the {len(block.get('customParameters', []))} parameters of "
+              f"release {_shipped_schema_version()}")
+
+    for learn_block in learn:
+        processor = learn_block.get("trainingProcessor")
+        if processor and processor != "gpu":
+            print(f"  [warn] learn block {learn_block['id']}: training processor is {processor!r}. "
+                  f"Fix: python3 -m ei.cli set-processor gpu (Studio has no field for it).")
+
+    dsp_id = int(os.environ.get("EI_DSP_BLOCK_ID") or (impulse.get("dspBlocks") or [{}])[0].get("id") or 0)
+    if dsp_id:
+        dsp = _get(_url("getDspConfig", project_id=pid, dsp_id=dsp_id)).get("dsp", {})
+        if dsp.get("normalizeData") not in (None, "none"):
+            ok = False
+            print(f"  [FAIL] DSP block {dsp_id}: normalizeData is {dsp['normalizeData']!r}. Studio would rescale "
+                  f"the audio and param axes before training. Fix: python3 -m ei.cli generate-features")
+        else:
+            print(f"  [ ok ] DSP block {dsp_id}: features are not normalized")
+
+    keras_info = _get(_url("getKeras", project_id=pid, learn_id=learn_id))
+    tts = keras_info.get("trainTestSplit")
+    if tts is not None and float(tts) != 0.0:
+        ok = False
+        print(f"  [FAIL] learn block {learn_id}: trainTestSplit is {tts} (Studio would steal "
+              f"{100 * float(tts):.0f}% of training data as a random validation split). "
+              f"Fix: run configure-impulse or train (sets it to 0).")
+    elif tts is not None:
+        print(f"  [ ok ] learn block {learn_id}: trainTestSplit is 0 (no Studio split)")
+
+    if cfg is not None:
+        stored = keras_info.get("customParameters") or {}
+        wanted = _config_to_custom_params(cfg)
+        for name in ("samplerate", "segment-length"):
+            if name in stored and str(stored[name]) != wanted[name]:
+                ok = False
+                print(f"  [FAIL] stored {name} is {stored[name]} but the config says {wanted[name]}. "
+                      f"`ei.cli train` sends the config's value, but a Save in Studio would train with "
+                      f"the stored one. Fix: set it in the learn block's parameters in Studio.")
+        _, changes = _plan_impulse(impulse, cfg)
+        if changes:
+            ok = False
+            print("  [FAIL] the impulse does not match this config:")
+            for line in changes:
+                print("         - " + line)
+            print("  Fix: python3 -m ei.cli configure-impulse --config <config>")
+        else:
+            print("  [ ok ] impulse matches the config (axes, window, frequency)")
+    else:
+        print("  [skip] impulse not checked (pass --config to check it against a config)")
+    print("  RESULT: " + ("ok" if ok else "NOT ready, see the [FAIL] lines above"))
+    return ok
+
+
+def cmd_check(args):
+    """Read-only report: is this project ready to train with this release of the CLI?"""
+    cfg = _load_config(args.config) if getattr(args, "config", None) else None
+    if not _check_project(cfg):
+        raise SystemExit(1)
 
 
 def cmd_prepare(args):
@@ -285,37 +464,118 @@ def cmd_prepare(args):
     ei_dir  = exp_dir / "ei_dataset"
     exp_dir.mkdir(parents=True, exist_ok=True)
 
-    sys.path.insert(0, str(Path(__file__).parent.parent))
-    from utils.dataset import generate_edge_impulse_dataset
+    from ei.dataset import generate_edge_impulse_dataset
 
-    max_dur = getattr(args, "max_duration", None)
     dev_name = getattr(args, "device_name", None)
     out = generate_edge_impulse_dataset(
         args.config,
         out_dir=str(ei_dir),
-        max_duration_sec=max_dur,
         device_name=dev_name,
     )
     print(f"EI dataset written to {out}")
 
 
+def _clear_samples(pid: str) -> None:
+    """Deletes every sample in the project, after saying how many."""
+    counts = {c: _get(_url("countSamples", project_id=pid), {"category": c}).get("count", 0)
+              for c in ("training", "testing")}
+    total = sum(counts.values())
+    if not total:
+        print("Project has no samples to replace.")
+        return
+    print(f"Replacing existing data: deleting {counts['training']} training and "
+          f"{counts['testing']} testing samples.")
+    result = _post(_url("deleteAllSamples", project_id=pid), {})
+    if not result.get("success"):
+        raise SystemExit(f"Could not delete the existing samples: {result.get('error', result)}")
+    try:
+        imp = _get(_url("getImpulse", project_id=pid)).get("impulse") or {}
+        for b in imp.get("dspBlocks") or []:
+            _post(_url("clearDspBlock", project_id=pid, dsp_id=b["id"]), {})
+        _post(_url("clearDataExplorer", project_id=pid), {})
+    except Exception:
+        pass
+
+
+_UPLOAD_MARKER = "uploaded.json"
+
+
+def _dataset_tasks(ei_dir: Path) -> List[tuple]:
+    """(category, path, x-label) for every prepared file: train 0 and val 1 in training, test 2."""
+    tasks = []
+    for category in ("training", "testing"):
+        files = sorted(list((ei_dir / category).glob("*.cbor")) + list((ei_dir / category).glob("*.json")))
+        for fpath in files:
+            if category == "testing":
+                label = "2"
+            elif "_val_" in fpath.name:
+                label = "1"
+            else:
+                label = "0"
+            tasks.append((category, fpath, label))
+    return tasks
+
+
+def _dataset_fingerprint(tasks: List[tuple]) -> str:
+    """Hash of the names, labels and bytes of the prepared files."""
+    h = hashlib.sha256()
+    for category, fpath, label in tasks:
+        h.update(f"{category}/{fpath.name}:{label}:".encode())
+        with open(fpath, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+    return h.hexdigest()
+
+
+def _already_uploaded(pid: str, ei_dir: Path, tasks: List[tuple], fingerprint: str) -> bool:
+    """True when our last upload to this project was this exact dataset and the project still
+    holds that many samples. The marker is written only after an upload with no failures."""
+    try:
+        marker = json.loads((ei_dir / _UPLOAD_MARKER).read_text())
+    except (OSError, ValueError):
+        return False
+    if str(marker.get("project_id")) != str(pid) or marker.get("fingerprint") != fingerprint:
+        return False
+    for category in ("training", "testing"):
+        expected = sum(1 for t in tasks if t[0] == category)
+        found = _get(_url("countSamples", project_id=pid), {"category": category}).get("count", -1)
+        if found != expected:
+            return False
+    return True
+
+
 def cmd_upload(args):
-    """Uploads EI CBOR/JSON files to EI ingestion API with HMAC signing."""
+    """Replaces the project's data with the prepared dataset.
+
+    The project holds one experiment's data at a time, so existing samples are deleted
+    first (pass --keep-existing to add to them instead). Signing with EI_HMAC_KEY is optional.
+    """
     exp_dir  = Path(args.experiment)
     ei_dir   = exp_dir / "ei_dataset"
     if not ei_dir.exists():
         raise SystemExit(f"No EI dataset at {ei_dir}. Run prepare first.")
 
     pid      = _project_id()
+    tasks = _dataset_tasks(ei_dir)
+    keep_existing = getattr(args, "keep_existing", False)
+    fingerprint = _dataset_fingerprint(tasks)
+    if not keep_existing and not getattr(args, "force_upload", False) \
+            and _already_uploaded(pid, ei_dir, tasks, fingerprint):
+        n_test = sum(1 for t in tasks if t[0] == "testing")
+        print(f"Project {pid} already holds this dataset ({len(tasks) - n_test} training + {n_test} "
+              f"testing samples, same content): upload skipped. Pass --force-upload to send it again.")
+        return "skipped"
+
     hmac_key = _hmac_key()
-    if not hmac_key:
-        raise SystemExit("EI_HMAC_KEY not set. "
-                         "Create one with: POST /api/{pid}/hmackeys (6-32 chars) "
-                         "then export EI_HMAC_KEY=<key>")
-    print(f"Uploading to project {pid}")
+    mode = "signed with EI_HMAC_KEY" if hmac_key else "unsigned (EI_HMAC_KEY not set)"
+    print(f"Uploading to project {pid}, {mode}")
+    (ei_dir / _UPLOAD_MARKER).unlink(missing_ok=True)
+    if keep_existing:
+        print("--keep-existing: existing samples stay.")
+    else:
+        _clear_samples(pid)
 
     import hmac as _hmac
-    import hashlib
     import time
     try:
         import cbor2 as _cbor2
@@ -323,14 +583,6 @@ def cmd_upload(args):
         _cbor2 = None
 
     from concurrent.futures import ThreadPoolExecutor, as_completed
-
-    tasks = []
-    label_counter = 0
-    for category, subdir in [("training", "training"), ("testing", "testing")]:
-        files = sorted(list((ei_dir / subdir).glob("*.cbor")) + list((ei_dir / subdir).glob("*.json")))
-        for fpath in files:
-            tasks.append((category, fpath, str(label_counter)))
-            label_counter += 1
 
     def _upload_one(task):
         category, fpath, label = task
@@ -343,10 +595,15 @@ def cmd_upload(args):
             with open(fpath, "rb") as f:
                 payload = _cbor2.load(f)
             payload["protected"]["iat"] = int(time.time())
-            payload["signature"] = "0" * 64
-            raw_cbor = _cbor2.dumps(payload)
-            sig = _hmac.new(hmac_key.encode(), raw_cbor, hashlib.sha256).hexdigest()
-            payload["signature"] = sig
+            if hmac_key:
+                payload["protected"]["alg"] = "HS256"
+                payload["signature"] = "0" * 64
+                raw_cbor = _cbor2.dumps(payload)
+                payload["signature"] = _hmac.new(hmac_key.encode(), raw_cbor,
+                                                 hashlib.sha256).hexdigest()
+            else:
+                payload["protected"]["alg"] = "none"
+                payload["signature"] = "00"
             data = _cbor2.dumps(payload)
             content_type = "application/cbor"
         else:
@@ -365,11 +622,20 @@ def cmd_upload(args):
                 "Content-Type": content_type,
             },
         )
-        try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return (True, fpath.name, "")
-        except Exception as e:
-            return (False, fpath.name, str(e))
+        last_err = ""
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    return (True, fpath.name, "")
+            except urllib.error.HTTPError as e:
+                last_err = str(e)
+                if e.code not in (429, 500, 502, 503, 504):
+                    break
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                last_err = str(e)
+            if attempt < 3:
+                time.sleep(2 ** attempt)
+        return (False, fpath.name, last_err)
 
     print(f"Uploading {len(tasks)} files in parallel (10 workers)...")
     ok = err = 0
@@ -388,6 +654,17 @@ def cmd_upload(args):
     print(f"Upload done: {ok} OK, {err} failed")
     if err:
         raise SystemExit("Some uploads failed.")
+    if not keep_existing:
+        (ei_dir / _UPLOAD_MARKER).write_text(json.dumps(
+            {"project_id": str(pid), "fingerprint": fingerprint, "files": len(tasks)}, indent=2))
+    return "uploaded"
+
+
+# Studio keeps these two options per DSP block and a new impulse gets different defaults on different plans
+# (free: importance off, enterprise: importance on and standard-scaler normalization).
+# "none" is required: any normalization rescales the audio and param_N axes before train.py reads them.
+# Feature importance is not used by training and costs compute, so it is off, like the reference project.
+_DSP_FEATURE_OPTIONS = {"calculateFeatureImportance": False, "normalizeData": "none"}
 
 
 def cmd_generate_features(args):
@@ -397,7 +674,7 @@ def cmd_generate_features(args):
     print(f"Generating features for DSP block {dsp_id}")
     result = _post(
         _url("generateFeaturesJob", project_id=pid),
-        {"dspId": dsp_id},
+        {"dspId": dsp_id, **_DSP_FEATURE_OPTIONS},
     )
     if not result.get("success"):
         raise SystemExit(f"Failed to start feature generation: {result}")
@@ -424,11 +701,35 @@ def cmd_generate_features(args):
     print("Features ready.")
 
 
+def _ensure_train_test_split_zero(pid: str, learn_id: int) -> None:
+    """Enforces trainTestSplit=0 on the learn block so Studio passes all training data untouched."""
+    keras = _get(_url("getKeras", project_id=pid, learn_id=learn_id))
+    tts = keras.get("trainTestSplit")
+    if tts is not None and float(tts) == 0.0:
+        return
+    result = _post(_url("setKeras", project_id=pid, learn_id=learn_id), {"trainTestSplit": 0})
+    if not result.get("success"):
+        raise SystemExit(f"Could not set trainTestSplit=0: {result.get('error', result)}")
+    print(f"Learn block {learn_id}: trainTestSplit {tts} -> 0")
+
+
 def cmd_train(args):
     """Starts a training job via the EI API and prints the job ID."""
     cfg = _load_config(args.config)
     pid = _project_id()
     learn_id = _find_learn_block(pid)
+    if getattr(args, "force", False):
+        print("--force: skipping the block check.")
+    else:
+        errors, _ = _compare_block(_declared_block(pid, learn_id))
+        if errors:
+            print("Refusing to train: this project's custom block does not match this release.")
+            for line in errors:
+                print(f"  - {line}")
+            raise SystemExit(_FIX_BLOCK + "\nRun `python3 -m ei.cli check` for the full report, "
+                             "or pass --force to train anyway (missing parameters then use the "
+                             "defaults inside the image).")
+    _ensure_train_test_split_zero(pid, learn_id)
     custom_params = _config_to_custom_params(cfg)
 
     print(f"Starting training job on learn block {learn_id}")
@@ -447,11 +748,51 @@ def cmd_train(args):
     return job_id
 
 
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+class _JobLog:
+    """Prints a job's EI log lines once each, oldest first.
+
+    The endpoint returns the last 1000 lines, newest first. Lines are identified by their
+    timestamp plus their position among the lines with that same timestamp. A line equal to the
+    one printed just before it is not printed again: EI repeats spinner lines such as "Pulling
+    container image..." every few seconds, and Studio shows them once.
+    """
+
+    def __init__(self, pid: str, job_id) -> None:
+        self.url = _url("getJobsLogs", project_id=pid, job_id=job_id)
+        self.seen: set = set()
+        self.last_text: Optional[str] = None
+
+    def print_new(self) -> None:
+        try:
+            items = _get(self.url, {"limit": 1000}).get("stdout") or []
+        except Exception:
+            return                      # a log hiccup must not stop the poll
+        per_ts: Dict[str, int] = {}
+        for item in reversed(items):
+            ts = item.get("created", "")
+            n = per_ts.get(ts, 0)
+            per_ts[ts] = n + 1
+            key = (ts, n)
+            if key in self.seen:
+                continue
+            self.seen.add(key)
+            text = _ANSI.sub("", item.get("data", "")).rstrip("\n")
+            text = re.sub(r"^\[spinner(-done)?\] ", "", text)
+            if text.strip() and text != self.last_text:
+                print(f"  | {text}")
+                self.last_text = text
+
+
 def cmd_status(args):
-    """Polls a job until it finishes and prints its status."""
+    """Prints a job's status; with --poll, waits for it and streams its EI log."""
     pid = _project_id()
     job_id = args.job_id
     poll = getattr(args, "poll", False)
+    log = _JobLog(pid, job_id) if poll else None
+    last_state = None
 
     while True:
         result = _get(_url("getJobStatus", project_id=pid, job_id=job_id))
@@ -459,7 +800,11 @@ def cmd_status(args):
         finished = job.get("finished") or job.get("finishedAt")
         success  = job.get("finishedSuccessful") if finished else None
         state    = "finished" if finished else ("running" if job.get("started") else "queued")
-        print(f"Job {job_id}: {state}" + (f" success={success}" if state == "finished" else ""))
+        if log is not None:
+            log.print_new()
+        if state != last_state or not poll:
+            print(f"Job {job_id}: {state}" + (f" success={success}" if state == "finished" else ""))
+            last_state = state
         if state == "finished" or not poll:
             break
         time.sleep(10)
@@ -467,22 +812,72 @@ def cmd_status(args):
     return 0 if success else 1
 
 
+_PREVIEW_ARTIFACTS = ("preview_target.wav", "preview_pred.wav", "spectral_snr.png", "metrics.json")
+
+
+def _read_custom_data_file(pid: str, learn_id: int, rel_path: str) -> bytes:
+    url = (_url("readLearnBlockCustomDataFile", project_id=pid, learn_id=learn_id)
+           + "?" + urllib.parse.urlencode({"path": rel_path}))
+    req = urllib.request.Request(url, headers={"x-api-key": _api_key()})
+    with urllib.request.urlopen(req) as r:
+        return r.read()
+
+
+def _download_aidax(pid: str, learn_id: int, listing: Optional[dict] = None) -> bytes:
+    """Fetches model.aidax from the learn block's custom_data folder.
+
+    ei/train.py writes the model there. Jobs trained by older images served it
+    through the tflite-float download instead, so that is the fallback. Whatever
+    is returned must parse as a model file, otherwise we may have fetched the
+    static TFLite stub and must not save it under the model's name.
+    """
+    if listing is None:
+        listing = _get(_url("listLearnBlockCustomDataFiles", project_id=pid, learn_id=learn_id))
+    paths = [f["path"] for f in listing.get("files", [])]
+    match = [p for p in paths if p == "model.aidax" or p.endswith("/model.aidax")]
+    if match:
+        source = f"custom_data/{match[0]}"
+        print(f"Downloading model.aidax from {source}")
+        data = _read_custom_data_file(pid, learn_id, match[0])
+    else:
+        url = f"{_BASE_URL}/api/{pid}/learn-data/{learn_id}/model/tflite-float"
+        source = "tflite-float (legacy)"
+        print(f"Downloading model.aidax from {source}")
+        req = urllib.request.Request(url, headers={"x-api-key": _api_key()})
+        with urllib.request.urlopen(req) as r:
+            data = r.read()
+    try:
+        model = json.loads(data)
+    except ValueError:
+        raise SystemExit(f"Downloaded {len(data)} bytes from {source} that are not a "
+                         f".aidax model (JSON). Was the job trained by an image older than "
+                         f"v0.1.1-beta, or is the file the static TFLite stub?")
+    if "layers" not in model:
+        raise SystemExit(f"Downloaded JSON from {source} has no 'layers': not a .aidax model.")
+    return data
+
+
 def cmd_download(args):
-    """Downloads model.aidax from the last finished EI training job."""
+    """Downloads model.aidax and evaluation artifacts from the last finished EI training job."""
     pid = _project_id()
     learn_id = _find_learn_block(pid)
     exp_dir = Path(args.experiment)
     out_dir = exp_dir / "artifacts"
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    listing = _get(_url("listLearnBlockCustomDataFiles", project_id=pid, learn_id=learn_id))
     dest = out_dir / "model.aidax"
-    print(f"Downloading trained model -> {dest}")
-    url = f"{_BASE_URL}/api/{pid}/learn-data/{learn_id}/model/tflite-float"
-    req = urllib.request.Request(url, headers={"x-api-key": _api_key()})
-    with urllib.request.urlopen(req) as r, open(dest, "wb") as f:
-        data = r.read()
-        f.write(data)
+    data = _download_aidax(pid, learn_id, listing=listing)
+    dest.write_bytes(data)
     print(f"Saved {dest} ({len(data)} bytes)")
+
+    paths = [f["path"] for f in listing.get("files", [])]
+    for name in _PREVIEW_ARTIFACTS:
+        match = [p for p in paths if p == name or p.endswith("/" + name)]
+        if match:
+            blob = _read_custom_data_file(pid, learn_id, match[0])
+            (out_dir / name).write_bytes(blob)
+            print(f"Saved {out_dir / name} ({len(blob)} bytes)")
 
 
 def cmd_cancel(args):
@@ -654,8 +1049,8 @@ def cmd_evaluate(args):
 def cmd_create_project(args):
     """Creates a new EI project and configures its impulse for this config.
 
-    Prints the new project ID. Set EI_PROJECT_ID to that value before running
-    the rest of the pipeline.
+    Prints the new project's API key, which is what the rest of the CLI needs
+    (the project is derived from it).
     """
     cfg  = _load_config(args.config)
     name = args.name or cfg.get("metadata", {}).get("name", "aida-x-model")
@@ -668,7 +1063,6 @@ def cmd_create_project(args):
     print(f"Project created: id={pid}  name={name}")
     if key:
         print(f"API key: {key}")
-    print(f"  export EI_PROJECT_ID={pid}")
     if key:
         print(f"  export EI_STUDIO_API_KEY={key}")
     # configure impulse immediately
@@ -676,60 +1070,116 @@ def cmd_create_project(args):
     return pid
 
 
-def _configure_impulse(pid: str, cfg: Dict) -> None:
-    """Creates/updates the EI project impulse with axes and window from config.
+def _window_ms(cfg: Dict) -> int:
+    """Window length in ms: the config's segment_length at its sample rate (else segment_ms)."""
+    sr = _config_samplerate(cfg)
+    training = cfg.get("training", {})
+    if "segment_length" in training:
+        return int(round(1000.0 * float(training["segment_length"]) / sr))
+    return int(round(float(training.get("segment_ms", 500.0))))
 
-    This must be called before uploading data so EI knows the sensor axis names
-    and window parameters. The window is 500 ms (or training.segment_ms).
+
+def _plan_impulse(existing: Dict, cfg: Dict):
+    """Works out what the impulse must look like for this config.
+
+    Returns (body, changes). `body` is the createImpulse request with every existing block
+    kept (ids, learn block, post-processing) and only the fields we own overwritten.
+    `changes` lists, in words, what differs; empty means the impulse already matches.
+    The fields we own are the input block's axes, window length and frequency, and the
+    DSP block's axes. Anything else, such as the learn block, is left alone.
     """
-    axes   = _axes_from_config(cfg)
-    sr     = int(cfg.get("model_config", {}).get("samplerate", 48000))
-    win_ms = int(round(float(cfg.get("training", {}).get("segment_ms", 500.0))))
-    if "segment_length" in cfg.get("training", {}):
-        win_ms = int(round(1000.0 * float(cfg["training"]["segment_length"]) / sr))
+    sr = _config_samplerate(cfg)
+    win_ms = _window_ms(cfg)
+    axes = list(_axes_from_config(cfg))
 
-    # Get existing impulse to preserve dsp/learn block IDs
-    existing = _get(_url("getImpulse", project_id=pid)).get("impulse", {})
-    dsp_blocks  = existing.get("dspBlocks", [])
-    learn_blocks = existing.get("learnBlocks", [])
-    pp_blocks   = existing.get("postProcessingBlocks", [])
+    inputs = [dict(b) for b in existing.get("inputBlocks", [])]
+    dsps = [dict(b) for b in existing.get("dspBlocks", [])]
+    if not inputs:
+        raise SystemExit("The project has no input block. Clone the AIDA-X reference project (https://studio.edgeimpulse.com/public/836188/live) "
+                         "first (see ei/README.md); this CLI does not build an impulse from nothing.")
+    if not dsps:
+        raise SystemExit("The project has no DSP block. Clone the AIDA-X reference project first: https://studio.edgeimpulse.com/public/836188/live")
 
-    input_block = {
-        "type":              "time-series",
-        "name":              "Time series",
-        "title":             "Time series data",
-        "axes":              axes,
-        "windowSizeMs":      win_ms,
-        "windowIncreaseMs":  win_ms,
-        "frequencyHz":       sr,
-        "padZeros":          False,
-    }
-    # Preserve existing block id if present
-    if existing.get("inputBlocks"):
-        input_block["id"] = existing["inputBlocks"][0]["id"]
+    changes = []
+    inp = inputs[0]
+    wanted = {"axes": axes, "windowSizeMs": win_ms, "windowIncreaseMs": win_ms,
+              "frequencyHz": sr, "padZeros": False}
+    for key, value in wanted.items():
+        if inp.get(key) != value:
+            changes.append(f"input block {inp.get('id')}: {key} {inp.get(key)!r} -> {value!r}")
+            inp[key] = value
+    for dsp in dsps:
+        if dsp.get("axes") != axes:
+            changes.append(f"DSP block {dsp.get('id')}: axes {dsp.get('axes')!r} -> {axes!r}")
+            dsp["axes"] = axes
 
     body = {
-        "inputBlocks":          [input_block],
-        "dspBlocks":            dsp_blocks,
-        "learnBlocks":          learn_blocks,
-        "postProcessingBlocks": pp_blocks,
+        "inputBlocks":          inputs,
+        "dspBlocks":            dsps,
+        "learnBlocks":          existing.get("learnBlocks", []),
+        "postProcessingBlocks": existing.get("postProcessingBlocks", []),
     }
+    return body, changes
+
+
+def _configure_impulse(pid: str, cfg: Dict, dry_run: bool = False) -> bool:
+    """Makes the project's impulse match this config. Returns True if it changed anything.
+
+    Does nothing when the impulse already matches, because updating an impulse makes
+    Edge Impulse discard the generated features.
+    """
+    existing = _get(_url("getImpulse", project_id=pid)).get("impulse", {})
+    body, changes = _plan_impulse(existing, cfg)
+    if not changes:
+        print("Impulse already matches this config (nothing changed).")
+        if not dry_run:
+            for lb in existing.get("learnBlocks", []):
+                _ensure_train_test_split_zero(pid, int(lb["id"]))
+        return False
+    print("Impulse needs updating:" if not dry_run else "Impulse would be updated (dry run):")
+    for line in changes:
+        print("  - " + line)
+    if dry_run:
+        return True
     result = _post(_url("createImpulse", project_id=pid), body)
-    if result.get("success"):
-        print(f"Impulse configured: axes={axes} window={win_ms} ms @ {sr} Hz")
-    else:
-        print(f"Warning: impulse config returned: {result.get('error', result)}")
+    if not result.get("success"):
+        raise SystemExit(f"Updating the impulse failed: {result.get('error', result)}")
+    print("Impulse updated. Generated features are discarded; run generate-features after uploading.")
+    for lb in existing.get("learnBlocks", []):
+        _ensure_train_test_split_zero(pid, int(lb["id"]))
+    return True
 
 
 def cmd_configure_impulse(args):
-    """Configures the EI project impulse axes and window to match this config.
+    """Makes the project's impulse axes, window and frequency match the config.
 
-    Run this once per project when switching to a config with different param
-    names or a different window size. Clears any generated features.
+    The project is the one the API key belongs to. Run it once per project, or whenever the
+    config's sample rate or segment length changes. It leaves the learn block untouched
+    (model type, size and training settings are sent with every `train`, so they need no
+    setup) and does nothing when the impulse already matches.
     """
     cfg = _load_config(args.config)
     pid = _project_id()
-    _configure_impulse(pid, cfg)
+    _configure_impulse(pid, cfg, dry_run=getattr(args, "dry_run", False))
+
+
+def cmd_set_processor(args):
+    """Sets the training processor (cpu or gpu) of the project's learn block.
+
+    Studio shows this per-impulse value only in the impulse list and has no field to change it
+    (the project-level "Use GPU for training" box is a different setting that training does
+    not read; see AGENTS.md). Everything else in the learn block is left as it is.
+    """
+    pid = _project_id()
+    learn_id = _find_learn_block(pid)
+    current = {b["id"]: b.get("trainingProcessor") for b in _get_impulse(pid)["impulse"]["learnBlocks"]}.get(learn_id)
+    if current == args.processor:
+        print(f"Learn block {learn_id} already uses {args.processor}.")
+        return
+    result = _post(_url("setKeras", project_id=pid, learn_id=learn_id), {"trainingProcessor": args.processor})
+    if not result.get("success"):
+        raise SystemExit(f"Could not set the training processor: {result.get('error', result)}")
+    print(f"Learn block {learn_id}: training processor {current} -> {args.processor}")
 
 
 def cmd_run(args):
@@ -769,6 +1219,7 @@ def build_parser():
         prog="python3 -m ei.cli",
         description="AIDA-X Edge Impulse pipeline CLI",
     )
+    p.add_argument("-v", "--verbose", action="store_true", help="enable debug logging")
     sub = p.add_subparsers(dest="command", required=True)
 
     def with_config(sp):
@@ -783,14 +1234,22 @@ def build_parser():
     with_config(cp)
     cp.add_argument("--name", default=None, help="project name (default: config metadata.name)")
     prep = with_config(with_experiment(sub.add_parser("prepare",       help="generate EI JSON dataset from recordings")))
-    prep.add_argument("--max-duration", type=float, default=None, help="cap sample duration in seconds per split (e.g. 30.0)")
-    prep.add_argument("--device-name", default=None, help="device name in EI (default: metadata.based or metadata.name)")
+    prep.add_argument("--device-name", default=None, help="uploader host/device name in EI (default: EI_DEVICE_NAME or hostname)")
     run_sp = with_config(with_experiment(sub.add_parser("run",             help="full pipeline")))
-    run_sp.add_argument("--max-duration", type=float, default=None, help="cap sample duration in seconds per split (e.g. 30.0)")
-    run_sp.add_argument("--device-name", default=None, help="device name in EI (default: metadata.based or metadata.name)")
-    with_experiment(sub.add_parser("upload",         help="upload EI JSON files to EI ingestion"))
+    run_sp.add_argument("--device-name", default=None, help="uploader host/device name in EI (default: EI_DEVICE_NAME or hostname)")
+    run_sp.add_argument("--force-upload", action="store_true", help="upload even if the project already holds this dataset")
+    ci = with_config(sub.add_parser("configure-impulse", help="make the project's impulse match the config"))
+    ci.add_argument("--dry-run", action="store_true", help="show what would change, change nothing")
+    up = with_experiment(sub.add_parser("upload", help="replace the project's data with the prepared dataset"))
+    up.add_argument("--keep-existing", action="store_true", help="add to the existing samples instead of replacing them")
+    up.add_argument("--force-upload", action="store_true", help="upload even if the project already holds this dataset")
+    ck = sub.add_parser("check", help="read-only: is this project ready to train with this release?")
+    ck.add_argument("--config", default=None, help="also check the impulse against this config")
     sub.add_parser("generate-features",              help="trigger DSP feature generation job")
-    with_config(sub.add_parser("train",              help="start EI training job"))
+    sp = sub.add_parser("set-processor", help="set the learn block's training processor")
+    sp.add_argument("processor", choices=["cpu", "gpu"])
+    tr_p = with_config(sub.add_parser("train",       help="start EI training job"))
+    tr_p.add_argument("--force", action="store_true", help="train even if the block check fails")
 
     st = sub.add_parser("status", help="poll job status")
     st.add_argument("--job-id", required=True)
@@ -812,11 +1271,16 @@ def build_parser():
 
 def main():
     args = build_parser().parse_args()
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(message)s",
+    )
     dispatch = {
         "create-project":    cmd_create_project,
         "run":               cmd_run,
-        "configure-dsp":     cmd_configure_dsp,
         "configure-impulse": cmd_configure_impulse,
+        "check":             cmd_check,
+        "set-processor":     cmd_set_processor,
         "prepare":           cmd_prepare,
         "upload":            cmd_upload,
         "generate-features": cmd_generate_features,

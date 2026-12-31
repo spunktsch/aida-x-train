@@ -19,36 +19,20 @@ code path.
 """
 
 import argparse
-import base64
 import glob
 import json
 import os
 import shutil
 import sys
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 
-# Minimal valid TFLite flatbuffer. Written to out-directory so EI's profiler
-# has a file to open. The profiling result is meaningless for RTNeural models.
-_DUMMY_TFLITE_B64 = (
-    "HAAAAFRGTDMUACAAHAAYABQAEAAMAAAACAAEABQAAAAcAAAAkAAAAOgAAACYAQAAqAEAAOwI"
-    "AAADAAAAAQAAABAAAAAAAAoAEAAMAAgABAAKAAAADAAAABwAAAA8AAAADwAAAHNlcnZpbmdf"
-    "ZGVmYXVsdAABAAAABAAAAJj///8BAAAABAAAAAgAAABvdXRwdXRfMAAAAAABAAAABAAAAAr/"
-    "//8EAAAABQAAAGlucHV0AAAAAgAAADQAAAAEAAAA3P///wQAAAAEAAAAEwAAAENPTlZFUlNJ"
-    "T05fTUVUQURBVEEACAAMAAgABAAIAAAAAwAAAAQAAAATAAAAbWluX3J1bnRpbWVfdmVyc2lv"
-    "bgAFAAAArAAAAKQAAACcAAAAfAAAAAQAAACS////BAAAAGAAAAAQAAAAAAAAAAgADgAIAAQA"
-    "CAAAABAAAAAkAAAAAAAGAAgABAAGAAAABAAAAAAAAAAMABgAFAAQAAwABAAMAAAAoYlyEBkkI"
-    "N8CAAAAAgAAAAQAAAAGAAAAyLjIxLjAAAAAAAAYACAAEAAYAAAAEAAAAEAAAADEuMTMuMAAAAA"
-    "AAAAAAAAAADM/v//0P7//9T+//8PAAAATUxJUiBDb252ZXJ0ZWQuAAEAAAAUAAAAAAAOABgA"
-    "FAAQAAwACAAEAA4AAAAUAAAAHAAAAEgAAABMAAAAUAAAAAQAAABtYWluAAAAAAEAAAAQAAAA"
-    "AAAKAAwAAAAIAAQACgAAAAgAAAAMAAAAAQAAAAEAAAABAAAAAAAAAAEAAAABAAAAAQAAAAAAAA"
-    "ACAAAAcAAAAAQAAACu////AAAAARQAAAAcAAAAHAAAAAIAAAAsAAAAAgAAAP////8BAAAAmP//"
-    "/xMAAABQYXJ0aXRpb25lZENhbGxfMTowAAIAAAABAAAAAQAAAAAAFgAcABgAAAAUABAADAAA"
-    "AAAACAAHABYAAAAAAAABFAAAACAAAAAgAAAAAQAAADQAAAACAAAA/////wEAAAAEAAQABAAAA"
-    "BcAAABzZXJ2aW5nX2RlZmF1bHRfaW5wdXQ6MAACAAAAAQAAAAEAAAABAAAAAAAAAAAAAAAAAAAAA"
-    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
-)
+# After every training job EI's profiler reads /home/model.tflite and, if the file has any bytes,
+# runs it on EI's validation split. Our model is not TFLite (it runs in RTNeural), and with
+# trainTestSplit 0 that split is empty, so any real TFLite file ends in a traceback
+# ("too many indices for array"). An empty file makes the profiler skip that step.
 
 # Fixed sensor layout shared with utils/dataset.py and ei/cli.py.
 # All EI projects use this fixed axis list; unused param channels are zero-filled.
@@ -72,7 +56,12 @@ def parse_args():
     p.add_argument("--skip-connection", type=int,   default=0)
     p.add_argument("--esr-weight",      type=float, default=0.75)
     p.add_argument("--dc-weight",       type=float, default=0.25)
+    p.add_argument("--mse-weight",      type=float, default=0.0)
+    p.add_argument("--mrstft-weight",   type=float, default=0.0)
     p.add_argument("--pre-filt",        default="awlp")
+    p.add_argument("--pre-filt-lpf-hz", type=float, default=0.0,
+                   help="low-pass cutoff in Hz for awlp/cwlp; 0 means the default")
+    p.add_argument("--schema-version",  default="")
     # Training
     p.add_argument("--epochs",                  type=int,   default=400)
     p.add_argument("--learning-rate",           type=float, default=5e-3)
@@ -86,6 +75,27 @@ def parse_args():
     p.add_argument("--normalization",   type=int,   default=0)
     p.add_argument("--n-params",        type=int,   default=0)
     return p.parse_known_args()[0]
+
+
+def _split_train_val_by_labels(X_train: np.ndarray, Y_train: Optional[np.ndarray], X_test: np.ndarray):
+    """Splits X_train into (train_windows, val_windows) using Y_split_train labels.
+
+    `ei.cli upload` tags CSV train windows with x-label "0" and CSV val windows with
+    x-label "1" (both in EI's training category, with trainTestSplit=0). Edge Impulse
+    maps sorted distinct labels to ascending integer indices in column 0 of
+    Y_split_train.npy (or a 1-D vector). When two label indices are present, the lower
+    index is train and the higher index is val. When X_test is non-empty (legacy
+    trainTestSplit > 0), it is used as val if Y_train does not carry two splits.
+    """
+    if Y_train is not None and len(Y_train) == len(X_train):
+        labels = Y_train[:, 0] if Y_train.ndim == 2 else Y_train
+        uniq = np.unique(labels)
+        print(f"Y_split_train: shape={Y_train.shape} dtype={Y_train.dtype} unique_col0={uniq[:10].tolist()} (count={len(uniq)})")
+        if len(uniq) == 2:
+            train_mask = labels == uniq[0]
+            val_mask = labels == uniq[1]
+            return X_train[train_mask], X_train[val_mask]
+    return X_train, X_test
 
 
 def load_ei_features(data_dir: str):
@@ -106,10 +116,34 @@ def load_ei_features(data_dir: str):
 
     X_train = X_train_flat.reshape(-1, window_samples, N_SENSORS).astype(np.float32)
     X_test  = X_test_flat.reshape( -1, window_samples, N_SENSORS).astype(np.float32)
-    return X_train, X_test
+    y_train_path = os.path.join(data_dir, "Y_split_train.npy")
+    Y_train = np.load(y_train_path, mmap_mode="r") if os.path.isfile(y_train_path) else None
+    return _split_train_val_by_labels(X_train, Y_train, X_test)
 
 
-def write_dataset(X_train, X_test, n_params: int, exp_dir: str):
+def check_knob_columns(windows: np.ndarray, n_params: int) -> Optional[str]:
+    """Checks the MAX_PARAMS knob columns against n_params; returns an error message or None.
+
+    Every EI project carries MAX_PARAMS knob columns, so a snapshot (n_params 0) uploads them as
+    zeros and train.py drops them. A knob column past n_params that is not zero means the data has
+    a knob the block parameters do not know about: dropping it would train one model over all knob
+    settings mixed together, so this is an error. A kept column that never changes is only a
+    warning: the model gets the input, but cannot learn what the knob does.
+    """
+    for k in range(MAX_PARAMS):
+        col = windows[:, :, 1 + k]
+        lo, hi = float(col.min()), float(col.max())
+        if k >= n_params and (lo != 0.0 or hi != 0.0):
+            return (f"the data has knob values on param_{k} (from {lo:g} to {hi:g}) but n-params is "
+                    f"{n_params}. The block parameter n-params must match the config's params.n "
+                    f"(`ei.cli train` sends it from the config).")
+        if k < n_params and lo == hi:
+            print(f"WARNING: knob param_{k} has the same value ({lo:g}) in every window; "
+                  f"the model cannot learn what it does.")
+    return None
+
+
+def write_dataset(X_train, X_val, n_params: int, exp_dir: str, samplerate: int = 48000):
     dataset_dir = Path(exp_dir) / "dataset"
     dataset_dir.mkdir(parents=True, exist_ok=True)
 
@@ -118,17 +152,25 @@ def write_dataset(X_train, X_test, n_params: int, exp_dir: str):
     # trailing param columns are zeros and are dropped before training.
     # target_audio is always the last column.
     n_in = 1 + n_params          # input_audio + real param columns
+    window_samples = X_train.shape[1]
     X_tr = X_train[:, :, :n_in].reshape(-1, n_in)
     y_tr = X_train[:, :, -1:].reshape(-1, 1)    # last column = target_audio
-    X_te = X_test[:, :, :n_in].reshape(-1, n_in)
-    y_te = X_test[:, :, -1:].reshape(-1, 1)
 
     np.save(dataset_dir / "x_train.npy", X_tr)
     np.save(dataset_dir / "y_train.npy", y_tr)
-    np.save(dataset_dir / "x_val.npy",   X_te)
-    np.save(dataset_dir / "y_val.npy",   y_te)
-    np.save(dataset_dir / "x_test.npy",  X_te)
-    np.save(dataset_dir / "y_test.npy",  y_te)
+
+    pieces = {"train": [int(window_samples)] * int(X_train.shape[0])}
+    if X_val is not None and len(X_val) > 0:
+        X_va = X_val[:, :, :n_in].reshape(-1, n_in)
+        y_va = X_val[:, :, -1:].reshape(-1, 1)
+        np.save(dataset_dir / "x_val.npy",  X_va)
+        np.save(dataset_dir / "y_val.npy",  y_va)
+        np.save(dataset_dir / "x_test.npy", X_va)
+        np.save(dataset_dir / "y_test.npy", y_va)
+        pieces["val"] = [int(window_samples)] * int(X_val.shape[0])
+    else:
+        X_va = np.zeros((0, n_in), np.float32)
+        y_va = np.zeros((0, 1), np.float32)
 
     # Same target levelling as the local pipeline: training multiplies the
     # targets by linear_gain, export divides it out of the output stage.
@@ -140,15 +182,15 @@ def write_dataset(X_train, X_test, n_params: int, exp_dir: str):
 
     manifest = {
         "input_channels": n_in,
-        "samplerate": 48000,
-        "pieces": {"train": [X_tr.shape[0]]},
+        "samplerate": samplerate,
+        "pieces": pieces,
         "linear_gain": linear_gain,
     }
     with open(dataset_dir / "manifest.json", "w") as f:
         json.dump(manifest, f)
 
     print(f"X_train: {X_tr.shape}  y_train: {y_tr.shape}")
-    print(f"X_test:  {X_te.shape}  y_test:  {y_te.shape}")
+    print(f"X_val:   {X_va.shape}  y_val:   {y_va.shape}")
 
 
 def build_config(args, n_params: int, exp_dir: str) -> str:
@@ -161,8 +203,16 @@ def build_config(args, n_params: int, exp_dir: str) -> str:
             "num_layers": args.n_layers,
             "samplerate": args.samplerate,
             "normalization": args.normalization == 1,
-            "loss_functions": {"esr": args.esr_weight, "dc": args.dc_weight},
+            "loss_functions": {
+                k: v for k, v in (
+                    ("esr", args.esr_weight),
+                    ("dc", args.dc_weight),
+                    ("mse", getattr(args, "mse_weight", 0.0)),
+                    ("mrstft", getattr(args, "mrstft_weight", 0.0)),
+                ) if v > 0
+            } or {"esr": 0.75, "dc": 0.25},
             "pre_filt": args.pre_filt,
+            **({"pre_filt_lpf_hz": args.pre_filt_lpf_hz} if args.pre_filt_lpf_hz > 0 else {}),
         },
         "training": {
             "epochs": args.epochs,
@@ -187,10 +237,18 @@ def build_config(args, n_params: int, exp_dir: str) -> str:
 def main():
     args = parse_args()
     n_params = args.n_params
+    if not 0 <= n_params <= MAX_PARAMS:
+        # The EI files carry MAX_PARAMS knob columns and the target after them. A larger n would
+        # silently read the target column as a knob.
+        print(f"ERROR: n-params must be between 0 and {MAX_PARAMS}, got {n_params}. "
+              f"Edge Impulse uses fixed axes; train locally for more knobs.")
+        return 2
     if args.skip_connection:
         print("ERROR: skip connections are no longer supported; set 'Skip connections' to 0")
         return 2
 
+    if args.schema_version:
+        print(f"AIDA-X EI block schema {args.schema_version}")
     print(f"AIDA-X EI block: model={args.model_type}-{args.hidden_size}-{args.n_layers} "
           f"epochs={args.epochs} lr={args.learning_rate} sr={args.samplerate} "
           f"seg={args.segment_length} n_params={n_params}/{MAX_PARAMS}")
@@ -199,11 +257,28 @@ def main():
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
     X_train, X_test = load_ei_features(args.data_directory)
+    for windows in (X_train, X_test):
+        if len(windows):
+            error = check_knob_columns(windows, n_params)
+            if error:
+                print(f"ERROR: {error}")
+                return 2
+
+    # The windows are joined end to end into one recording, and training cuts it into segments of
+    # segment_length. A segment that is not a whole fraction of a window would run across the join
+    # between two windows, which belong to different parts of the recordings. Edge Impulse passes
+    # the project's stored value, which can be out of date.
+    window_samples = X_train.shape[1]
+    if window_samples % args.segment_length != 0:
+        print(f"ERROR: segment-length {args.segment_length} does not divide the Edge Impulse window "
+              f"of {window_samples} samples, so training segments would cross window joins. "
+              f"Set segment-length to {window_samples} (or a divisor of it).")
+        return 2
 
     for subdir in ("dataset", "checkpoints", "logs", "artifacts"):
         os.makedirs(os.path.join(EXP_DIR, subdir), exist_ok=True)
 
-    write_dataset(X_train, X_test, n_params, EXP_DIR)
+    write_dataset(X_train, X_test, n_params, EXP_DIR, args.samplerate)
     build_config(args, n_params, EXP_DIR)
 
     # Mark prepare complete so cli.py train skips the prepare phase
@@ -217,25 +292,34 @@ def main():
     if rc != 0:
         return rc
 
+    if (os.path.exists(os.path.join(EXP_DIR, "dataset", "x_test.npy"))
+            or os.path.exists(os.path.join(EXP_DIR, "dataset", "x_val.npy"))):
+        print("=== evaluate ===")
+        rc = cli.main(["evaluate", "--experiment", EXP_DIR])
+        if rc != 0:
+            return rc
+
     print("=== export ===")
     rc = cli.main(["export", "--experiment", EXP_DIR])
     if rc != 0:
         return rc
 
     os.makedirs(args.out_directory, exist_ok=True)
+    custom_dir = os.path.join(args.out_directory, "custom_data")
+    os.makedirs(custom_dir, exist_ok=True)
     for f in glob.glob(os.path.join(EXP_DIR, "artifacts", "*")):
         shutil.copy(f, args.out_directory)
-        print(f"  {os.path.basename(f)} -> {args.out_directory}")
+        shutil.copy(f, custom_dir)
+        print(f"  {os.path.basename(f)} -> {args.out_directory} (+ custom_data/)")
     best = os.path.join(EXP_DIR, "checkpoints", "best.pt")
     if os.path.exists(best):
         shutil.copy(best, args.out_directory)
 
-    # Copy model.aidax as model.tflite so EI's download endpoint serves model.aidax
-    aidax_src = os.path.join(EXP_DIR, "artifacts", "model.aidax")
-    if os.path.exists(aidax_src):
-        tflite_path = os.path.join(args.out_directory, "model.tflite")
-        shutil.copy(aidax_src, tflite_path)
-        print(f"  model.aidax copied -> {tflite_path}")
+    # model.tflite is an empty placeholder for EI's profiler (see the top of this file).
+    # model.aidax stays model.aidax and is also written to custom_data/, which EI exposes
+    # through the learn-data custom-data endpoints (this is how `ei.cli download` gets it).
+    open(os.path.join(args.out_directory, "model.tflite"), "wb").close()
+    print(f"  model.tflite (empty placeholder for EI's profiler) -> {args.out_directory}")
 
     return 0
 

@@ -4,46 +4,34 @@ This directory contains the Edge Impulse integration and custom learning block f
 
 ## Project Setup
 
-To get started with Edge Impulse Studio:
+1. **Clone the Reference Project**:
+   Open the official AIDA-X reference project on Edge Impulse Studio and click **Clone**:
+   [https://studio.edgeimpulse.com/public/836188/live](https://studio.edgeimpulse.com/public/836188/live)
 
-1. **Visit the Reference Project**:
-   Open the official AIDA-X reference project on Edge Impulse Studio:
-   [https://studio.edgeimpulse.com/studio/836188](https://studio.edgeimpulse.com/studio/836188)
+2. **Generate an Admin API Key**:
+   In your cloned project, go to **Dashboard -> Keys** (`https://studio.edgeimpulse.com/studio/<your-prj-id>/keys`):
+   - Click **Add new API key**, select the **Admin** role, and copy the key.
 
-2. **Clone the Project**:
-   Click the **"Clone this project"** button in the top-right corner.
-   *(This will also guide you through creating a free Edge Impulse account if you do not already have one).*
-
-3. **Get Your Project ID**:
-   Once cloned, Edge Impulse will create a copy under your account and assign it a unique project ID (`<user-prj-id>`), visible in your browser address bar: `https://studio.edgeimpulse.com/studio/<user-prj-id>`.
-
-4. **Generate an Admin API Key**:
-   Navigate to your project keys page at:
-   `https://studio.edgeimpulse.com/studio/<user-prj-id>/keys`
-   - Click **"Add new API key"**.
-   - Select the **"Admin"** role.
-   - Check **"Set as development key"**.
-   - Copy the generated API key.
-
-5. **Set Environment Variables**:
+3. **Set Environment Variables**:
    ```bash
-   export EI_STUDIO_API_KEY=<user-api-key>
-   export EI_PROJECT_ID=<user-prj-id>
+   export EI_STUDIO_API_KEY=<your-api-key>
+   # Optional:
+   # export EI_HMAC_KEY=<your-hmac-key>      # sign uploads with HS256 (unsigned if unset)
+   # export EI_DEVICE_NAME=<workstation>     # uploader name shown in EI Devices (default: hostname)
    ```
+   `ei.cli` derives the project ID automatically from `EI_STUDIO_API_KEY`.
 
 ---
 
 ## Running Training via CLI
 
-Once your cloned project is set up, `ei.cli` automates the entire cloud pipeline:
-- Auto-detects the Raw Data DSP block and the custom AIDA-X learning block in your impulse.
-- Configures input sensor axes to match your experiment config parameters (`input_audio`, `param_0..N`, `target_audio`).
-- Prepares and uploads dataset segments to Edge Impulse cloud storage.
-- Triggers cloud DSP feature extraction.
-- Launches the PyTorch training container on Edge Impulse GPU nodes (Tesla T4).
-- Monitors training progress and downloads the trained `model.aidax` artifact.
-
-> **Human Intervention**: None is required during normal execution. Because you cloned the reference project, the impulse already has the Raw Data DSP block and custom AIDA-X learn block wired. We recommend not to alter the Impulse manually in the Studio. For suggestions or questions, please open an issue in this repository.
+`ei.cli` automates the cloud pipeline:
+- Verifies your cloned project's block schema, `trainTestSplit=0`, and impulse (`check`).
+- Configures the impulse input/DSP axes, window size, and sample rate (`configure-impulse`).
+- Runs `core.dataset.prepare` and packages non-straddling 500 ms CBOR windows (`prepare`), mapping up to 2 knobs in config order onto the fixed axes `input_audio, param_0, param_1, target_audio`.
+- Replaces project samples (`upload`), tagging CSV `train` (`0`) and `val` (`1`) in `training` and CSV `test` (`2`) in `testing`.
+- Runs DSP feature generation (`generate-features`, with `normalizeData: "none"` and `calculateFeatureImportance: false`).
+- Launches PyTorch training on Edge Impulse GPU nodes (`train`, enforcing `trainTestSplit=0`), then downloads `model.aidax` from `custom_data/` (`download`).
 
 ### Full Pipeline (One Command)
 
@@ -56,37 +44,43 @@ python3 -m ei.cli run \
 ### Step by Step
 
 ```bash
-# 1. Set DSP axes to match config param count
-python3 -m ei.cli configure-dsp --config configs/snapshot_lstm16_1.json
+# 1. Verify project block, impulse, and settings
+python3 -m ei.cli check --config configs/snapshot_lstm16_1.json
 
-# 2. Generate EI JSON dataset from recordings
+# 2. Configure impulse window, sample rate, and axes (idempotent)
+python3 -m ei.cli configure-impulse --config configs/snapshot_lstm16_1.json
+
+# 3. Prepare CBOR windows (via core.dataset.prepare)
 python3 -m ei.cli prepare \
     --config     configs/snapshot_lstm16_1.json \
     --experiment runs/my_experiment
 
-# 3. Upload JSON files to EI
+# 4. Upload CBOR files to EI (replaces existing samples; pass --keep-existing to append)
 python3 -m ei.cli upload --experiment runs/my_experiment
 
-# 4. Trigger DSP feature generation and wait
+# 5. Trigger DSP feature generation and wait
 python3 -m ei.cli generate-features
 
-# 5. Start training job (all hyperparams from config)
+# 6. Start training job (all hyperparameters from config)
 python3 -m ei.cli train --config configs/snapshot_lstm16_1.json
 
-# 6. Poll until done
+# 7. Poll until done
 python3 -m ei.cli status --job-id <id> --poll
 
-# 7. Download model.aidax
+# 8. Download model.aidax (and optionally evaluate locally)
 python3 -m ei.cli download --experiment runs/my_experiment
+python3 -m ei.cli evaluate --model runs/my_experiment/artifacts/model.aidax --config configs/snapshot_lstm16_1.json
 ```
+
+*(If your cloned project's learn block shows `cpu` instead of `gpu`, run `python3 -m ei.cli set-processor gpu`.)*
 
 ---
 
 ## Hyperparameters
 
-All 17 parameters in `parameters.json` are passed via `customParameters` in the
+All 21 parameters in `parameters.json` are passed via `customParameters` in the
 training API call and read from `sys.argv` by `train.py`. They are derived
-automatically from the experiment config by `ei/cli.py:_config_to_custom_params`:
+from the experiment config by `ei/cli.py:_config_to_custom_params`:
 
 | parameter | source in config |
 |---|---|
@@ -99,7 +93,10 @@ automatically from the experiment config by `ei/cli.py:_config_to_custom_params`
 | `n-layers` | `model_config.num_layers` |
 | `esr-weight` | `model_config.loss_functions.esr` |
 | `dc-weight` | `model_config.loss_functions.dc` |
+| `mse-weight` | `model_config.loss_functions.mse` |
+| `mrstft-weight` | `model_config.loss_functions.mrstft` |
 | `pre-filt` | `model_config.pre_filt` |
+| `pre-filt-lpf-hz` | `model_config.pre_filt_lpf_hz` |
 | `samplerate` | `model_config.samplerate` |
 | `normalization` | `model_config.normalization` |
 | `batch-size` | `training.batch_size` |
@@ -107,6 +104,7 @@ automatically from the experiment config by `ei/cli.py:_config_to_custom_params`
 | `warmup-length` | `training.warmup_length` |
 | `tbptt-interval` | `training.tbptt_interval` |
 | `n-params` | `params.n` |
+| `schema-version` | shipped release schema (`0.1.1-beta`, read-only) |
 
 Target levelling: the block automatically levels training targets to -18 dBFS RMS
 (`linear_gain` in the dataset manifest) and compensates that gain in the
@@ -118,40 +116,19 @@ exported model's output stage, identical to the local pipeline.
 
 ```
 real recordings (WAV + CSV)
-      ↓  ei/cli.py prepare   (utils/dataset.py:generate_edge_impulse_dataset)
-EI Data Acquisition JSON files   ← one per segment per dataset entry
-      ↓  ei/cli.py upload    (EI ingestion API)
+      ↓  ei/cli.py prepare   (ei/dataset.py -> core.dataset.prepare)
+EI Data Acquisition CBOR files   ← one piece-bounded segment per file
+      ↓  ei/cli.py upload    (EI ingestion API; train=0, val=1 -> training; test=2 -> testing)
 EI Studio raw data store
       ↓  ei/cli.py generate-features  (EI DSP block, POST /jobs/generate-features)
-X_split_{train,test}.npy   ← (n_windows, window_samples * n_sensors) float32
-      ↓  EI passes these to ei/train.py at job start
-model.aidax
+X_split_train.npy, Y_split_train.npy   ← (n_windows, segment_length * 4) float32
+      ↓  ei/train.py splits train (0) / val (1) via Y_split_train.npy
+custom_data/model.aidax (+ empty model.tflite for EI's profiler)
       ↓  ei/cli.py download
-local artifacts/
+local artifacts/model.aidax
 ```
 
-The JSON format follows the Edge Impulse Data Acquisition specification:
-
-```json
-{
-  "protected": {"ver": "v1", "alg": "HS256", "iat": 1234567890},
-  "signature": "0000...0000",
-  "payload": {
-    "device_name": "AIDA-X_CAPTURE",
-    "device_type": "AIDA-X_TRAINER",
-    "interval_ms": 0.02267573696145124,
-    "sensors": [
-      {"name": "input_audio", "units": "wav"},
-      {"name": "param_0",     "units": "scalar"},
-      {"name": "target_audio","units": "wav"}
-    ],
-    "values": [[x0, p0, y0], [x1, p0, y1], ...]
-  }
-}
-```
-
-Sensor layout: `[input_audio, param_0 ... param_n, target_audio]`.
-For a snapshot model (`n=0`), only `input_audio` and `target_audio` are present.
+Fixed 4-sensor layout: `[input_audio, param_0, param_1, target_audio]`. Unused parameter columns are zero-filled and dropped by `ei/train.py` according to `--n-params`.
 
 ---
 
@@ -161,47 +138,14 @@ For a snapshot model (`n=0`), only `input_audio` and `target_audio` are present.
 |------|---------|
 | `train.py` | Container entrypoint — EI calls this when a training job starts |
 | `cli.py` | Local CLI — drives the full EI pipeline from an experiment config via API |
-| `upload.py` | Low-level upload helper (used by `cli.py upload`) |
-| `parameters.json` | EI block parameter schema (all 17 params exposed in Studio UI) |
+| `dataset.py` | Packages `core.dataset.prepare` output into pre-windowed CBOR files |
+| `parameters.json` | EI block parameter schema (all 21 params exposed in Studio UI) |
 
 ---
-
-## Appendix: Block IDs and Custom Overrides
-
-By default, `ei.cli` automatically detects the DSP block and learn block IDs directly from the Edge Impulse project impulse.
-
-If you have multiple DSP or custom learning blocks in a single project, you can inspect their IDs:
-
-```bash
-python3 - <<'EOF'
-import os, json, urllib.request
-API_KEY = os.environ["EI_STUDIO_API_KEY"]
-PID     = os.environ["EI_PROJECT_ID"]
-req = urllib.request.Request(
-    f"https://studio.edgeimpulse.com/v1/api/{PID}/impulse",
-    headers={"x-api-key": API_KEY}
-)
-with urllib.request.urlopen(req) as r:
-    imp = json.loads(r.read())["impulse"]
-print("DSP blocks:")
-for b in imp.get("dspBlocks", []):
-    print(f"  id={b['id']}  type={b.get('type')}  name={b.get('name','')}")
-print("Learn blocks:")
-for b in imp.get("learnBlocks", []):
-    print(f"  id={b['id']}  type={b.get('type')}  name={b.get('name','')}")
-EOF
-```
-
-And explicitly set environment variable overrides if desired:
-
-```bash
-export EI_DSP_BLOCK_ID=35
-export EI_LEARN_BLOCK_ID=42
-```
 
 ### Docker Image Reference
 
 - Image: `aidadsp/aida-x-train-ei:latest`
 - Built from: `Dockerfile.ei`
 - Entrypoint: `ei/train.py`
-- Reference project: [https://studio.edgeimpulse.com/studio/836188](https://studio.edgeimpulse.com/studio/836188)
+- Reference project: [https://studio.edgeimpulse.com/public/836188/live](https://studio.edgeimpulse.com/public/836188/live)

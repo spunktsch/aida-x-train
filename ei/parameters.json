@@ -5,7 +5,7 @@
         "name": "AIDA-X Neural Audio Processor",
         "description": "LSTM/GRU-based neural audio processing model for audio effects modeling and conditioning. Supports both LSTM and GRU architectures with configurable parameters.",
         "operatesOn": "other",
-        "indRequiresGpu": false,
+        "indRequiresGpu": true,
         "repositoryUrl": "https://github.com/AidaDSP/aida-x-train"
     },
     "parameters": [
@@ -41,7 +41,10 @@
             "name": "Model architecture",
             "value": "LSTM",
             "type": "select",
-            "valid": ["LSTM", "GRU"],
+            "valid": [
+                "LSTM",
+                "GRU"
+            ],
             "help": "Recurrent unit type.",
             "param": "model-type"
         },
@@ -74,12 +77,41 @@
             "param": "dc-weight"
         },
         {
+            "name": "MSE loss weight",
+            "value": "0",
+            "type": "float",
+            "help": "Weight for Mean Squared Error loss (0 disables).",
+            "param": "mse-weight"
+        },
+        {
+            "name": "MRSTFT loss weight",
+            "value": "0",
+            "type": "float",
+            "help": "Weight for Multi-Resolution STFT spectral loss (0 disables).",
+            "param": "mrstft-weight"
+        },
+        {
             "name": "Pre-emphasis filter",
             "value": "awlp",
             "type": "select",
-            "valid": ["none", "hp", "fd", "aw", "awlp"],
-            "help": "Perceptual pre-emphasis filter applied before loss computation.",
+            "valid": [
+                "none",
+                "hp",
+                "fd",
+                "aw",
+                "awlp",
+                "cw",
+                "cwlp"
+            ],
+            "help": "Perceptual pre-emphasis filter applied before loss computation. awlp suits 6-string guitar, cwlp suits 7-string and bass (set the cutoff below).",
             "param": "pre-filt"
+        },
+        {
+            "name": "Pre-emphasis low-pass cutoff (Hz)",
+            "value": "0",
+            "type": "float",
+            "help": "Cutoff of the low-pass inside awlp and cwlp. 0 uses the default (5965.9 Hz). Must be below half the sample rate.",
+            "param": "pre-filt-lpf-hz"
         },
         {
             "name": "Sample rate (Hz)",
@@ -129,6 +161,14 @@
             "type": "int",
             "help": "Number of continuous control parameters (e.g. gain knob). 0 for a snapshot model.",
             "param": "n-params"
+        },
+        {
+            "name": "Schema version (read-only)",
+            "value": "0.1.1-beta",
+            "type": "string",
+            "readonly": true,
+            "help": "Version of this parameter list. ei.cli check compares it with the version it ships with.",
+            "param": "schema-version"
         }
     ]
 }
