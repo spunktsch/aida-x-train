@@ -190,13 +190,22 @@ class CompositeLoss(nn.Module):
 
     def compute(self, output: torch.Tensor, target: torch.Tensor):
         """Returns (total, {name: value}) so each term can be logged."""
+        # DC offset must always be measured on the unfiltered signals; A-weighting
+        # or high-pass pre-emphasis has ~0 gain at 0 Hz and would otherwise blind
+        # the DC loss term completely.
+        raw_output, raw_target = output, target
         if self.pre_emphasis is not None:
-            output, target = self.pre_emphasis(output, target)
+            filt_output, filt_target = self.pre_emphasis(output, target)
+        else:
+            filt_output, filt_target = output, target
 
         total = torch.zeros((), device=output.device, dtype=output.dtype)
         parts = {}
         for name, weight, term in zip(self.names, self.weights, self.terms):
-            value = term(output, target)
+            if name.lower() == "dc":
+                value = term(raw_output, raw_target)
+            else:
+                value = term(filt_output, filt_target)
             parts[name] = float(value.detach())
             total = total + weight * value
 
