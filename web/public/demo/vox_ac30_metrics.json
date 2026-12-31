@@ -1,0 +1,84 @@
+{
+  "split": "test",
+  "checkpoint": "best",
+  "samplerate": 48000,
+  "seconds": 115.5,
+  "esr": 0.018168369733205268,
+  "snr_db": 17.40684040641197,
+  "dc": 6.917209595199085e-12,
+  "spectral_snr": {
+    "overall_snr_db": 17.41,
+    "raw_esr": 0.018168,
+    "passband_snr_db": 18.09,
+    "passband_esr": 0.015532,
+    "bands": [
+      {
+        "name": "Sub-bass (< 80 Hz)",
+        "fmin": 0,
+        "fmax": 80,
+        "target_power_pct": 0.3,
+        "error_power_pct": 9.9,
+        "esr": 0.6122765837448665,
+        "snr_db": 2.1305234965271045
+      },
+      {
+        "name": "Bass fundamental (80-250 Hz)",
+        "fmin": 80,
+        "fmax": 250,
+        "target_power_pct": 7.2,
+        "error_power_pct": 6.7,
+        "esr": 0.016808617294157932,
+        "snr_db": 17.744680109041205
+      },
+      {
+        "name": "Body & Lower Mid (250-1000 Hz)",
+        "fmin": 250,
+        "fmax": 1000,
+        "target_power_pct": 41.9,
+        "error_power_pct": 20.5,
+        "esr": 0.008774438920811659,
+        "snr_db": 20.567806448206643
+      },
+      {
+        "name": "Presence & Bite (1k-5k Hz)",
+        "fmin": 1000,
+        "fmax": 5000,
+        "target_power_pct": 50.0,
+        "error_power_pct": 58.9,
+        "esr": 0.021199394598940487,
+        "snr_db": 16.736765412454773
+      },
+      {
+        "name": "Cabinet Rolloff (> 5k Hz)",
+        "fmin": 5000,
+        "fmax": 24000,
+        "target_power_pct": 0.6,
+        "error_power_pct": 4.0,
+        "esr": 0.12835277658842306,
+        "snr_db": 8.91594732025746
+      }
+    ],
+    "octave_centers_hz": [
+      63,
+      125,
+      250,
+      500,
+      1000,
+      2000,
+      4000,
+      8000,
+      16000
+    ],
+    "octave_snr_db": [
+      3.66,
+      16.32,
+      23.69,
+      28.3,
+      9.76,
+      3.06,
+      2.47,
+      9.57,
+      -6.64
+    ]
+  }
+}

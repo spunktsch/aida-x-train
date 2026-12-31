@@ -1,0 +1,178 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+
+  --bg-ground: #111315;
+  --bg-shell: #0c0e10;
+  --bg-surface: #171a1e;
+  --bg-elevated: #1d2127;
+  --bg-well: #13161a;
+
+  --border-subtle: #252b33;
+  --border-strong: #343c47;
+
+  --fg-primary: #f3f5f7;
+  --fg-secondary: #a2acb8;
+  --fg-muted: #8b96a3;
+
+  /* Authentic AIDA-X palette tempered for calm long-session legibility */
+  --ax-lime: #b8f200;
+  --ax-lime-hover: #c9ff24;
+  --ax-lime-soft: rgba(184, 242, 0, 0.11);
+  --ax-lime-border: rgba(184, 242, 0, 0.42);
+  --ax-ink-on-lime: #101214;
+
+  /* Signal routing reference accents */
+  --sig-real: #38bdf8;
+  --sig-real-soft: rgba(56, 189, 248, 0.12);
+  --sig-pass: #22c55e;
+  --sig-pass-soft: rgba(34, 197, 94, 0.12);
+  --sig-warn: #f59e0b;
+  --sig-warn-soft: rgba(245, 158, 11, 0.12);
+  --sig-err: #ef4444;
+  --sig-err-soft: rgba(239, 68, 68, 0.12);
+
+  accent-color: var(--ax-lime);
+  caret-color: var(--ax-lime);
+  scrollbar-color: #39424d #111315;
+}
+
+@theme inline {
+  --font-sans: var(--font-sans), system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+* {
+  border-color: var(--border-subtle);
+}
+
+html {
+  background-color: var(--bg-ground);
+  scroll-padding-top: 5.5rem;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 0.9375rem;
+  line-height: 1.5;
+}
+
+::selection {
+  background: rgba(184, 242, 0, 0.28);
+  color: #ffffff;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ax-lime);
+  outline-offset: 2px;
+}
+
+.tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Crisp 45-degree schematic chamfer for signature progression controls */
+.chamfer-cta {
+  clip-path: polygon(
+    8px 0,
+    100% 0,
+    100% calc(100% - 8px),
+    calc(100% - 8px) 100%,
+    0 100%,
+    0 8px
+  );
+}
+
+/* Native <dialog> scroll containment & backdrop (Modern Web Guidance) */
+dialog {
+  color: var(--fg-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  padding: 0;
+  margin: auto;
+  max-width: min(36rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 2rem);
+  border-radius: 0.75rem;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+dialog.drawer-right {
+  margin: 0 0 0 auto;
+  height: 100dvh;
+  max-height: 100dvh;
+  width: min(30rem, 100vw);
+  max-width: 100vw;
+  border-radius: 0;
+  border-left: 1px solid var(--border-strong);
+  border-top: 0;
+  border-right: 0;
+  border-bottom: 0;
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background: rgba(7, 9, 12, 0.76);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Form validation only after interaction */
+input:not([type="range"]):not([type="radio"]):not([type="checkbox"]):user-invalid,
+select:user-invalid {
+  border-color: var(--sig-err);
+}
+
+.visually-hidden {
+  position: absolute;
+  clip-path: inset(50%);
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  white-space: nowrap;
+}
+
+/* Indeterminate sweep for active Step 03 substeps without discrete % */
+@keyframes substep-sweep {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.substep-indeterminate {
+  width: 38%;
+  animation: substep-sweep 1.55s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .substep-indeterminate {
+    width: 45%;
+    transform: none;
+    animation: none;
+    opacity: 0.72;
+  }
+}
