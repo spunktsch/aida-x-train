@@ -3,7 +3,7 @@
   Turnkey Google Cloud Run deployment for AIDA-X Cloud Studio (Windows PowerShell).
 .EXAMPLE
   $env:EI_STUDIO_API_KEY = "ei_..."
-  .\cloud\deploy.ps1 -ProjectId "my-aidax-studio" -Region "europe-west3"
+  .\cloud\deploy.ps1 -ProjectId "aida-x-capture" -Region "europe-west3"
 #>
 
 param(
@@ -20,6 +20,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+# Ensure user-installed gcloud SDK is in PATH
+$sdkBin = Join-Path $env:LOCALAPPDATA "Google\Cloud SDK\google-cloud-sdk\bin"
+if ((Test-Path $sdkBin) -and ($env:PATH -notlike "*$sdkBin*")) {
+    $env:PATH = "$sdkBin;$env:PATH"
+}
+
 if (-not (Get-Command gcloud -ErrorAction SilentlyContinue)) {
     throw "gcloud CLI not found. Install Google Cloud SDK or run 'bash cloud/deploy.sh' inside Google Cloud Shell."
 }
@@ -27,13 +33,27 @@ if (-not $env:EI_STUDIO_API_KEY) {
     throw "Set `$env:EI_STUDIO_API_KEY = 'ei_...' before running this script."
 }
 
+function Invoke-GcloudCheck {
+    param([string[]]$GcloudArgs)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & gcloud @GcloudArgs 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 if (-not $Bucket) { $Bucket = "$ProjectId-aidax-captures" }
 $SaEmail = "$SaName@$ProjectId.iam.gserviceaccount.com"
+$ArRepo = $ServiceName
+$Image = "$Region-docker.pkg.dev/$ProjectId/$ArRepo/${ServiceName}:latest"
 
 Write-Host "==> Project: $ProjectId | Region: $Region | Service: $ServiceName"
 gcloud config set project $ProjectId | Out-Null
 
-Write-Host "==> 1/7 Enabling Google Cloud APIs..."
+Write-Host "==> 1/8 Enabling Google Cloud APIs..."
 gcloud services enable `
     run.googleapis.com `
     cloudbuild.googleapis.com `
@@ -43,25 +63,31 @@ gcloud services enable `
     secretmanager.googleapis.com `
     iamcredentials.googleapis.com
 
-Write-Host "==> 2/7 Creating GCS bucket with 24h/14d lifecycle + CORS..."
-gcloud storage buckets describe "gs://$Bucket" 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
+Write-Host "==> 2/8 Ensuring Artifact Registry Docker repository..."
+if (-not (Invoke-GcloudCheck @("artifacts", "repositories", "describe", $ArRepo, "--location=$Region"))) {
+    gcloud artifacts repositories create $ArRepo `
+        --repository-format=docker `
+        --location=$Region `
+        --description="AIDA-X Cloud Studio container images"
+}
+
+Write-Host "==> 3/8 Creating GCS bucket with 24h/14d lifecycle + CORS..."
+if (-not (Invoke-GcloudCheck @("storage", "buckets", "describe", "gs://$Bucket"))) {
     gcloud storage buckets create "gs://$Bucket" --location=$Region --uniform-bucket-level-access
 }
 gcloud storage buckets update "gs://$Bucket" `
     --lifecycle-file=cloud/gcs-lifecycle.json `
     --cors-file=cloud/gcs-cors.json
 
-Write-Host "==> 3/7 Ensuring Firestore (Native Mode) database..."
-gcloud firestore databases describe --database="(default)" 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
+Write-Host "==> 4/8 Ensuring Firestore (Native Mode) database..."
+if (-not (Invoke-GcloudCheck @("firestore", "databases", "describe", "--database=(default)"))) {
     gcloud firestore databases create --location=$Region --type=firestore-native
 }
 
-Write-Host "==> 4/7 Creating least-privilege Cloud Run service account..."
-gcloud iam service-accounts describe $SaEmail 2>$null | Out-Null
-if ($LASTEXITCODE -ne 0) {
+Write-Host "==> 5/8 Creating least-privilege Cloud Run service account..."
+if (-not (Invoke-GcloudCheck @("iam", "service-accounts", "describe", $SaEmail))) {
     gcloud iam service-accounts create $SaName --display-name="AIDA-X Cloud Studio Runner"
+    Start-Sleep -Seconds 5
 }
 
 $roles = @(
@@ -77,25 +103,26 @@ foreach ($role in $roles) {
         --condition=None | Out-Null
 }
 
-Write-Host "==> 5/7 Storing EI_STUDIO_API_KEY in Secret Manager..."
+Write-Host "==> 6/8 Storing EI_STUDIO_API_KEY in Secret Manager..."
 $tmpSecret = New-TemporaryFile
 try {
-    [System.IO.File]::WriteAllText($tmpSecret.FullName, $env:EI_STUDIO_API_KEY)
-    gcloud secrets describe $SecretName 2>$null | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        gcloud secrets create $SecretName --data-file=$tmpSecret.FullName
+    $secretPath = $tmpSecret.FullName
+    [System.IO.File]::WriteAllText($secretPath, $env:EI_STUDIO_API_KEY)
+    if (-not (Invoke-GcloudCheck @("secrets", "describe", $SecretName))) {
+        gcloud secrets create $SecretName --data-file=$secretPath
     } else {
-        gcloud secrets versions add $SecretName --data-file=$tmpSecret.FullName
+        gcloud secrets versions add $SecretName --data-file=$secretPath
     }
+    if ($LASTEXITCODE -ne 0) { throw "Failed to store secret $SecretName" }
 } finally {
     Remove-Item -Force -ErrorAction SilentlyContinue $tmpSecret.FullName
 }
 
-Write-Host "==> 6/7 Building unified multi-stage image via Cloud Build..."
-$Image = "gcr.io/$ProjectId/$ServiceName:latest"
-gcloud builds submit --tag $Image --file cloud/Dockerfile .
+Write-Host "==> 7/8 Building unified multi-stage image via Cloud Build..."
+gcloud builds submit --config=cloud/cloudbuild.yaml --substitutions="_IMAGE=$Image" .
+if ($LASTEXITCODE -ne 0) { throw "Cloud Build failed" }
 
-Write-Host "==> 7/7 Deploying Cloud Run service..."
+Write-Host "==> 8/8 Deploying Cloud Run service..."
 gcloud run deploy $ServiceName `
     --image=$Image `
     --region=$Region `
@@ -109,6 +136,7 @@ gcloud run deploy $ServiceName `
     --set-env-vars="GCS_BUCKET=$Bucket,GCS_SIGNING_SA_EMAIL=$SaEmail,FIRESTORE_COLLECTION=$FirestoreCollection" `
     --set-secrets="EI_STUDIO_API_KEY=${SecretName}:latest" `
     --allow-unauthenticated
+if ($LASTEXITCODE -ne 0) { throw "Cloud Run deploy failed" }
 
 $Url = gcloud run services describe $ServiceName --region=$Region --format="value(status.url)"
 Write-Host ""
