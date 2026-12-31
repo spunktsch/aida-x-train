@@ -54,7 +54,7 @@ import rename_and_copy_aidax as aidax_sorter
 DEFAULT_RECORDINGS_DIR = Path("recordings")
 DEFAULT_CONFIGS_DIR = Path("configs/auto")
 DEFAULT_RUNS_DIR = Path("runs")
-DEFAULT_READY_DIR = Path("ready")
+DEFAULT_READY_DIR = aidax_sorter.DEFAULT_READY_DIR
 DEFAULT_SAMPLERATES = [48000]
 DEFAULT_MODELS = ["lstm20", "lstm48", "wavenet_a1"]
 DEFAULT_LICENSE = "CC BY-NC 4.0"
@@ -395,6 +395,7 @@ def parse_session(
     default_csv: Optional[Path],
     default_author: str,
     default_align: bool,
+    recordings_dir: Optional[Path] = None,
 ) -> Optional[SessionPlan]:
     input_wav = _find_input_wav(session_dir)
     if input_wav is None:
@@ -475,13 +476,23 @@ def parse_session(
             csv_path_str = _rel_posix(default_csv, workspace_root)
 
     # Derive clean session_id and metadata fields
-    try:
-        rel_parts = session_dir.resolve().relative_to(workspace_root.resolve()).parts
-        # Strip leading recordings/ folder when building ID
-        id_parts = rel_parts[1:] if len(rel_parts) > 1 else rel_parts
-        raw_session_id = "_".join(id_parts)
-    except ValueError:
-        raw_session_id = session_dir.name
+    raw_session_id = session_dir.name
+    if recordings_dir is not None:
+        try:
+            rel_parts = session_dir.resolve().relative_to(recordings_dir.resolve()).parts
+            if rel_parts:
+                raw_session_id = "_".join(rel_parts)
+        except ValueError:
+            pass
+    else:
+        try:
+            rel_parts = session_dir.resolve().relative_to(workspace_root.resolve()).parts
+            # Strip leading recordings/ folder when building ID
+            id_parts = rel_parts[1:] if len(rel_parts) > 1 else rel_parts
+            if id_parts:
+                raw_session_id = "_".join(id_parts)
+        except ValueError:
+            pass
     session_id = aidax_sorter.safe_slug(raw_session_id, space_replacement="_")
 
     name_parts = [p for p in session_dir.name.split("_") if p]
@@ -558,9 +569,14 @@ def discover_session_dirs(recordings_dir: Path) -> List[Path]:
         return []
     found: List[Path] = []
     # Check both direct children and nested directories
+    base_resolved = recordings_dir.resolve()
     candidates = [recordings_dir] + sorted(p for p in recordings_dir.rglob("*") if p.is_dir())
     for directory in candidates:
-        if any(part.startswith(".") or part.startswith("_") for part in directory.parts):
+        try:
+            rel_parts = directory.resolve().relative_to(base_resolved).parts
+        except ValueError:
+            rel_parts = directory.parts
+        if any(part.startswith(".") or part.startswith("_") for part in rel_parts):
             continue
         if _find_input_wav(directory) is not None:
             found.append(directory)
@@ -665,9 +681,19 @@ def _update_batch_status(runs_dir: Path, exp_name: str, record: Dict[str, Any]) 
         except Exception:
             data = {}
     data[exp_name] = record
+    payload = json.dumps(data, indent=2)
     tmp_path = status_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    tmp_path.replace(status_path)
+    try:
+        tmp_path.write_text(payload, encoding="utf-8")
+        tmp_path.replace(status_path)
+    except OSError:
+        # Drive FUSE can reject atomic replace; fall back to direct write.
+        status_path.write_text(payload, encoding="utf-8")
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
 
 
 def run_experiment_pipeline(
@@ -815,6 +841,7 @@ def sync_once(
             default_csv=args.default_csv,
             default_author=args.author,
             default_align=not args.no_align,
+            recordings_dir=recordings_dir,
         )
         if plan is None:
             continue

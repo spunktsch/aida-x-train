@@ -46,6 +46,21 @@ QUALITY_TIERS = (
     "wavenet",
 )
 
+GDRIVE_READY_DIR = Path(r"C:\code\gdrive\Meine Ablage\AIDA DSP\ready")
+
+
+def default_ready_dir() -> Path:
+    """Prefer the local Google Drive AIDA DSP/ready folder when available."""
+    try:
+        if GDRIVE_READY_DIR.parent.exists():
+            return GDRIVE_READY_DIR
+    except OSError:
+        pass
+    return Path("ready")
+
+
+DEFAULT_READY_DIR = default_ready_dir()
+
 # Trailing architecture annotations sometimes present in metadata.name, e.g. "(LSTM48)" or "(WAVENET_A1)"
 _ARCH_SUFFIX_RE = re.compile(
     r"\s*\(\s*(?:(?:lstm|gru)[-_ ]?\d+(?:[-_x]\d+)?|wavenet(?:[-_ ]?a\d+(?:[-_ ]?(?:nano|standard))?)?)\s*\)\s*$",
@@ -551,8 +566,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ready",
         type=Path,
-        default=Path("ready"),
-        help="Destination root directory (default: ready).",
+        default=DEFAULT_READY_DIR,
+        help=f"Destination root directory (default: {DEFAULT_READY_DIR}).",
     )
     parser.add_argument(
         "--author",
