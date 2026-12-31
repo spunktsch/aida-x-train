@@ -1,9 +1,12 @@
 export interface ApiHealth {
   status: string;
+  auth_required?: boolean;
+  authenticated?: boolean;
   gpu_ready: boolean;
   shared_gpu_mode: boolean;
   dry_run: boolean;
   storage_mode: "local" | "gcs";
+  store_mode?: "sqlite" | "firestore";
   queue: { running: number; queued: number };
 }
 
@@ -83,7 +86,10 @@ export function resolveApiUrl(pathOrUrl: string): string {
 
 export async function fetchHealth(): Promise<ApiHealth | null> {
   try {
-    const res = await fetch(resolveApiUrl("/api/health"), { cache: "no-store" });
+    const res = await fetch(resolveApiUrl("/api/health"), {
+      cache: "no-store",
+      credentials: "include",
+    });
     if (!res.ok) return null;
     return (await res.json()) as ApiHealth;
   } catch {
@@ -91,9 +97,32 @@ export async function fetchHealth(): Promise<ApiHealth | null> {
   }
 }
 
+export async function loginStudio(password: string): Promise<void> {
+  const res = await fetch(resolveApiUrl("/api/auth/login"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "include",
+    body: JSON.stringify({ password }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error((err as { detail?: string }).detail || "Incorrect access password.");
+  }
+}
+
+export async function logoutStudio(): Promise<void> {
+  await fetch(resolveApiUrl("/api/auth/logout"), {
+    method: "POST",
+    credentials: "include",
+  }).catch(() => {});
+}
+
 export async function fetchJobs(): Promise<ApiJob[]> {
   try {
-    const res = await fetch(resolveApiUrl("/api/jobs?limit=25"), { cache: "no-store" });
+    const res = await fetch(resolveApiUrl("/api/jobs?limit=25"), {
+      cache: "no-store",
+      credentials: "include",
+    });
     if (!res.ok) return [];
     const data = (await res.json()) as { jobs?: ApiJob[] };
     return data.jobs ?? [];
@@ -106,6 +135,7 @@ export async function createJob(files: File[]): Promise<{ job: ApiJob; uploads: 
   const res = await fetch(resolveApiUrl("/api/jobs"), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    credentials: "include",
     body: JSON.stringify({
       files: files.map((f) => ({
         name: f.name,
@@ -128,7 +158,10 @@ export function uploadFileWithProgress(
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    const isExternalSignedUrl = /^https?:\/\//i.test(target.url);
     xhr.open(target.method || "PUT", resolveApiUrl(target.url));
+    // Never send session cookies to external GCS V4 Signed URLs (CORS wildcard forbids credentials).
+    xhr.withCredentials = !isExternalSignedUrl;
     xhr.setRequestHeader("Content-Type", target.content_type || "application/octet-stream");
     xhr.upload.onprogress = (evt) => {
       if (evt.lengthComputable && evt.total > 0) {
@@ -165,6 +198,7 @@ export async function startJob(
   const res = await fetch(resolveApiUrl(`/api/jobs/${jobId}/start`), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    credentials: "include",
     body: JSON.stringify(config),
   });
   if (!res.ok) {
@@ -176,7 +210,10 @@ export async function startJob(
 
 export async function fetchJob(jobId: string): Promise<ApiJob | null> {
   try {
-    const res = await fetch(resolveApiUrl(`/api/jobs/${jobId}`), { cache: "no-store" });
+    const res = await fetch(resolveApiUrl(`/api/jobs/${jobId}`), {
+      cache: "no-store",
+      credentials: "include",
+    });
     if (!res.ok) return null;
     return (await res.json()) as ApiJob;
   } catch {
@@ -185,7 +222,10 @@ export async function fetchJob(jobId: string): Promise<ApiJob | null> {
 }
 
 export async function cancelJob(jobId: string): Promise<ApiJob | null> {
-  const res = await fetch(resolveApiUrl(`/api/jobs/${jobId}/cancel`), { method: "POST" });
+  const res = await fetch(resolveApiUrl(`/api/jobs/${jobId}/cancel`), {
+    method: "POST",
+    credentials: "include",
+  });
   if (!res.ok) return null;
   return (await res.json()) as ApiJob;
 }

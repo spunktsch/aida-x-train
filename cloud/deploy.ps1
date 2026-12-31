@@ -15,6 +15,7 @@ param(
     [string]$Bucket = "",
     [string]$SaName = "aidax-studio-runner",
     [string]$SecretName = "ei-studio-api-key",
+    [string]$PasswordSecretName = "studio-access-password",
     [string]$FirestoreCollection = "aidax_jobs"
 )
 
@@ -114,6 +115,25 @@ try {
         gcloud secrets versions add $SecretName --data-file=$secretPath
     }
     if ($LASTEXITCODE -ne 0) { throw "Failed to store secret $SecretName" }
+    $secretsArg = "EI_STUDIO_API_KEY=${SecretName}:latest"
+    if ($env:STUDIO_ACCESS_PASSWORD) {
+        $tmpPw = New-TemporaryFile
+        try {
+            $pwPath = $tmpPw.FullName
+            [System.IO.File]::WriteAllText($pwPath, $env:STUDIO_ACCESS_PASSWORD)
+            if (-not (Invoke-GcloudCheck @("secrets", "describe", $PasswordSecretName))) {
+                gcloud secrets create $PasswordSecretName --data-file=$pwPath
+            } else {
+                gcloud secrets versions add $PasswordSecretName --data-file=$pwPath
+            }
+            if ($LASTEXITCODE -ne 0) { throw "Failed to store secret $PasswordSecretName" }
+        } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $tmpPw.FullName
+        }
+        $secretsArg = "$secretsArg,STUDIO_ACCESS_PASSWORD=${PasswordSecretName}:latest"
+    } elseif (Invoke-GcloudCheck @("secrets", "describe", $PasswordSecretName)) {
+        $secretsArg = "$secretsArg,STUDIO_ACCESS_PASSWORD=${PasswordSecretName}:latest"
+    }
 } finally {
     Remove-Item -Force -ErrorAction SilentlyContinue $tmpSecret.FullName
 }
@@ -134,7 +154,7 @@ gcloud run deploy $ServiceName `
     --max-instances=1 `
     --no-cpu-throttling `
     --set-env-vars="GCS_BUCKET=$Bucket,GCS_SIGNING_SA_EMAIL=$SaEmail,FIRESTORE_COLLECTION=$FirestoreCollection" `
-    --set-secrets="EI_STUDIO_API_KEY=${SecretName}:latest" `
+    --set-secrets=$secretsArg `
     --allow-unauthenticated
 if ($LASTEXITCODE -ne 0) { throw "Cloud Run deploy failed" }
 

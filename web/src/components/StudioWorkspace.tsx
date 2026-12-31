@@ -13,6 +13,7 @@ import {
   Download,
   History,
   Loader2,
+  Lock,
   PlayCircle,
   Trash2,
   UploadCloud,
@@ -20,6 +21,7 @@ import {
 } from "lucide-react";
 import { AbAuditionPlayer } from "@/components/AbAuditionPlayer";
 import { CancelConfirmDialog, JobHistoryDialog } from "@/components/Dialogs";
+import { PasswordGate } from "@/components/PasswordGate";
 import { SignalRoute, type RouteStation } from "@/components/SignalRoute";
 import {
   cancelJob,
@@ -27,6 +29,7 @@ import {
   fetchHealth,
   fetchJob,
   fetchJobs,
+  logoutStudio,
   resolveApiUrl,
   startJob,
   uploadFileWithProgress,
@@ -100,8 +103,9 @@ export function StudioWorkspace() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const rawFilesRef = useRef<Map<string, File>>(new Map());
 
-  // Live backend health & active backend job
+  // Live backend health, auth state & active backend job
   const [health, setHealth] = useState<ApiHealth | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
   const [liveJob, setLiveJob] = useState<ApiJob | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [uploadBanner, setUploadBanner] = useState<string | null>(null);
@@ -147,47 +151,48 @@ export function StudioWorkspace() {
     });
   }, []);
 
-  // Load backend health, real job list, and resume ?job=<id> on page mount
-  useEffect(() => {
-    let active = true;
-    const boot = async () => {
-      const [h, serverJobs] = await Promise.all([fetchHealth(), fetchJobs()]);
-      if (!active) return;
-      setHealth(h);
+  const loadStudioSession = useCallback(async () => {
+    const h = await fetchHealth();
+    setHealth(h);
+    setAuthChecked(true);
+    if (h?.auth_required && !h.authenticated) {
+      return;
+    }
 
-      if (serverJobs.length > 0) {
-        const mapped: JobSummary[] = serverJobs
-          .filter((j) => j.status !== "draft")
-          .map((j) => ({
-            jobId: j.job_id,
-            title: j.title || j.job_id,
-            mode: j.files.filter((f) => f.toLowerCase().endsWith(".wav")).length > 2 ? "parametric" : "snapshot",
-            arch: j.result?.arch || String(j.config?.quality || "high"),
-            status: j.status === "completed" ? "completed" : j.status === "cancelled" ? "cancelled" : "running",
-            createdAt: new Date(j.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-            testEsr: j.result?.esr ?? undefined,
-            testSnrDb: j.result?.snr_db ?? undefined,
-            canonicalFilename: j.result?.canonical_filename,
-          }));
-        setJobs([...mapped, ...INITIAL_JOB_HISTORY]);
-      }
+    const serverJobs = await fetchJobs();
+    if (serverJobs.length > 0) {
+      const mapped: JobSummary[] = serverJobs
+        .filter((j) => j.status !== "draft")
+        .map((j) => ({
+          jobId: j.job_id,
+          title: j.title || j.job_id,
+          mode: j.files.filter((f) => f.toLowerCase().endsWith(".wav")).length > 2 ? "parametric" : "snapshot",
+          arch: j.result?.arch || String(j.config?.quality || "high"),
+          status: j.status === "completed" ? "completed" : j.status === "cancelled" ? "cancelled" : "running",
+          createdAt: new Date(j.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+          testEsr: j.result?.esr ?? undefined,
+          testSnrDb: j.result?.snr_db ?? undefined,
+          canonicalFilename: j.result?.canonical_filename,
+        }));
+      setJobs([...mapped, ...INITIAL_JOB_HISTORY]);
+    }
 
-      const params = new URLSearchParams(window.location.search);
-      const resumeId = params.get("job");
-      if (resumeId) {
-        const resumed = await fetchJob(resumeId);
-        if (!active || !resumed) return;
-        setLiveJob(resumed);
-        setActiveJobId(resumed.job_id);
-        if (resumed.title) setGearName(resumed.title.split(" · ")[0]);
-        setActiveStep(resumed.status === "completed" ? "review" : "monitor");
-      }
-    };
-    void boot();
-    return () => {
-      active = false;
-    };
+    const params = new URLSearchParams(window.location.search);
+    const resumeId = params.get("job");
+    if (resumeId) {
+      const resumed = await fetchJob(resumeId);
+      if (!resumed) return;
+      setLiveJob(resumed);
+      setActiveJobId(resumed.job_id);
+      if (resumed.title) setGearName(resumed.title.split(" · ")[0]);
+      setActiveStep(resumed.status === "completed" ? "review" : "monitor");
+    }
   }, []);
+
+  // Load backend health, auth status, real job list, and resume ?job=<id> on page mount
+  useEffect(() => {
+    void loadStudioSession();
+  }, [loadStudioSession]);
 
   // Poll live backend job while queued or running
   useEffect(() => {
@@ -575,6 +580,18 @@ export function StudioWorkspace() {
     return "Cloud GPU ready";
   }, [health]);
 
+  if (!authChecked) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[var(--bg-ground)]">
+        <Loader2 className="h-5 w-5 animate-spin text-[var(--ax-lime)]" aria-label="Loading studio" />
+      </div>
+    );
+  }
+
+  if (health?.auth_required && !health.authenticated) {
+    return <PasswordGate onUnlocked={loadStudioSession} />;
+  }
+
   return (
     <div className="flex min-h-screen flex-col bg-[var(--bg-ground)]">
       {/* Minimal topbar — shared server GPU active */}
@@ -628,6 +645,22 @@ export function StudioWorkspace() {
               <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>{gpuStatusLabel}</span>
             </span>
+
+            {health?.auth_required && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await logoutStudio();
+                  setLiveJob(null);
+                  await loadStudioSession();
+                }}
+                title="Lock studio"
+                aria-label="Lock studio"
+                className="inline-flex cursor-pointer items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 text-[var(--fg-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--fg-primary)]"
+              >
+                <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
           </div>
         </div>
       </header>

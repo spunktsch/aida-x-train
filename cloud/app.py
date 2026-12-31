@@ -15,12 +15,20 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .auth import (
+    clear_session_cookie,
+    is_auth_required,
+    is_request_authenticated,
+    require_auth,
+    set_session_cookie,
+    verify_password_with_rate_limit,
+)
 from .storage import MAX_UPLOAD_BYTES, build_storage, sanitize_filename
 from .store import build_store
 from .worker import TrainingWorker
@@ -49,11 +57,15 @@ app = FastAPI(title="AIDA-X Cloud Studio API", version="1.0.0", lifespan=lifespa
 cors_origins = [o.strip() for o in os.environ.get("CORS_ORIGINS", "http://localhost:3100,http://127.0.0.1:3100").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=cors_origins or ["*"],
-    allow_credentials=False,
+    allow_origins=cors_origins,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+class LoginRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=256)
 
 
 class FileDescriptor(BaseModel):
@@ -95,20 +107,46 @@ def _decorate_job(doc: Dict[str, Any]) -> Dict[str, Any]:
 
 
 @app.get("/api/health")
-def health() -> Dict[str, Any]:
+def health(request: Request) -> Dict[str, Any]:
+    auth_req = is_auth_required()
+    authed = is_request_authenticated(request)
     gpu_ready = bool(os.environ.get("EI_STUDIO_API_KEY")) or os.environ.get("CLOUD_DRY_RUN") == "1"
     return {
         "status": "ok",
-        "gpu_ready": gpu_ready,
+        "auth_required": auth_req,
+        "authenticated": authed,
+        "gpu_ready": gpu_ready if authed else False,
         "shared_gpu_mode": True,
         "dry_run": os.environ.get("CLOUD_DRY_RUN") == "1",
         "storage_mode": STORAGE_MODE,
         "store_mode": STORE_MODE,
-        "queue": store.active_counts(),
+        "queue": store.active_counts() if authed else {"running": 0, "queued": 0},
     }
 
 
-@app.post("/api/jobs")
+@app.get("/api/auth/status")
+def auth_status(request: Request) -> Dict[str, bool]:
+    return {
+        "auth_required": is_auth_required(),
+        "authenticated": is_request_authenticated(request),
+    }
+
+
+@app.post("/api/auth/login")
+def auth_login(req: LoginRequest, request: Request, response: Response) -> Dict[str, bool]:
+    verify_password_with_rate_limit(request, req.password)
+    if is_auth_required():
+        set_session_cookie(response, request)
+    return {"authenticated": True}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request, response: Response) -> Dict[str, bool]:
+    clear_session_cookie(response, request)
+    return {"authenticated": False}
+
+
+@app.post("/api/jobs", dependencies=[Depends(require_auth)])
 def create_job(req: CreateJobRequest) -> Dict[str, Any]:
     job_id = f"job_{uuid.uuid4().hex[:10]}"
     upload_targets: List[Dict[str, str]] = []
@@ -125,7 +163,7 @@ def create_job(req: CreateJobRequest) -> Dict[str, Any]:
     return {"job": _decorate_job(doc), "uploads": upload_targets}
 
 
-@app.put("/api/jobs/{job_id}/files/{filename}")
+@app.put("/api/jobs/{job_id}/files/{filename}", dependencies=[Depends(require_auth)])
 async def upload_local_file(job_id: str, filename: str, request: Request) -> Dict[str, Any]:
     doc = store.get_job(job_id)
     if doc is None:
@@ -156,7 +194,7 @@ async def upload_local_file(job_id: str, filename: str, request: Request) -> Dic
     return {"job_id": job_id, "filename": safe, "bytes": written}
 
 
-@app.post("/api/jobs/{job_id}/start")
+@app.post("/api/jobs/{job_id}/start", dependencies=[Depends(require_auth)])
 def start_job(job_id: str, req: StartJobRequest) -> Dict[str, Any]:
     doc = store.get_job(job_id)
     if doc is None:
@@ -183,13 +221,13 @@ def start_job(job_id: str, req: StartJobRequest) -> Dict[str, Any]:
     return _decorate_job(updated)
 
 
-@app.get("/api/jobs")
+@app.get("/api/jobs", dependencies=[Depends(require_auth)])
 def list_jobs(limit: int = Query(default=20, ge=1, le=50)) -> Dict[str, Any]:
     docs = store.list_jobs(limit=limit)
     return {"jobs": [_decorate_job(d) for d in docs]}
 
 
-@app.get("/api/jobs/{job_id}")
+@app.get("/api/jobs/{job_id}", dependencies=[Depends(require_auth)])
 def get_job(job_id: str) -> Dict[str, Any]:
     doc = store.get_job(job_id)
     if doc is None:
@@ -197,7 +235,7 @@ def get_job(job_id: str) -> Dict[str, Any]:
     return _decorate_job(doc)
 
 
-@app.post("/api/jobs/{job_id}/cancel")
+@app.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(require_auth)])
 def cancel_job(job_id: str) -> Dict[str, Any]:
     if not worker.cancel_job(job_id):
         raise HTTPException(status_code=404, detail="Job not found")
@@ -206,7 +244,7 @@ def cancel_job(job_id: str) -> Dict[str, Any]:
     return _decorate_job(doc)
 
 
-@app.get("/api/jobs/{job_id}/artifacts/{kind}")
+@app.get("/api/jobs/{job_id}/artifacts/{kind}", dependencies=[Depends(require_auth)])
 def download_artifact(job_id: str, kind: str, download: Optional[str] = None):
     doc = store.get_job(job_id)
     if doc is None:

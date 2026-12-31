@@ -15,6 +15,7 @@ SERVICE_NAME="${SERVICE_NAME:-aida-x-studio}"
 BUCKET="${BUCKET:-${PROJECT_ID}-aidax-captures}"
 SA_NAME="${SA_NAME:-aidax-studio-runner}"
 SECRET_NAME="${SECRET_NAME:-ei-studio-api-key}"
+PASSWORD_SECRET_NAME="${PASSWORD_SECRET_NAME:-studio-access-password}"
 FIRESTORE_COLLECTION="${FIRESTORE_COLLECTION:-aidax_jobs}"
 
 if [[ -z "${PROJECT_ID}" ]]; then
@@ -91,6 +92,18 @@ else
   printf '%s' "${EI_STUDIO_API_KEY}" | gcloud secrets versions add "${SECRET_NAME}" --data-file=-
 fi
 
+SECRETS_ARG="EI_STUDIO_API_KEY=${SECRET_NAME}:latest"
+if [[ -n "${STUDIO_ACCESS_PASSWORD:-}" ]]; then
+  if ! gcloud secrets describe "${PASSWORD_SECRET_NAME}" >/dev/null 2>&1; then
+    printf '%s' "${STUDIO_ACCESS_PASSWORD}" | gcloud secrets create "${PASSWORD_SECRET_NAME}" --data-file=-
+  else
+    printf '%s' "${STUDIO_ACCESS_PASSWORD}" | gcloud secrets versions add "${PASSWORD_SECRET_NAME}" --data-file=-
+  fi
+  SECRETS_ARG="${SECRETS_ARG},STUDIO_ACCESS_PASSWORD=${PASSWORD_SECRET_NAME}:latest"
+elif gcloud secrets describe "${PASSWORD_SECRET_NAME}" >/dev/null 2>&1; then
+  SECRETS_ARG="${SECRETS_ARG},STUDIO_ACCESS_PASSWORD=${PASSWORD_SECRET_NAME}:latest"
+fi
+
 echo "==> 7/8 Building unified container via Cloud Build..."
 gcloud builds submit --config=cloud/cloudbuild.yaml --substitutions="_IMAGE=${IMAGE}" .
 
@@ -106,7 +119,7 @@ gcloud run deploy "${SERVICE_NAME}" \
   --max-instances=1 \
   --no-cpu-throttling \
   --set-env-vars="GCS_BUCKET=${BUCKET},GCS_SIGNING_SA_EMAIL=${SA_EMAIL},FIRESTORE_COLLECTION=${FIRESTORE_COLLECTION}" \
-  --set-secrets="EI_STUDIO_API_KEY=${SECRET_NAME}:latest" \
+  --set-secrets="${SECRETS_ARG}" \
   --allow-unauthenticated
 
 URL="$(gcloud run services describe "${SERVICE_NAME}" --region="${REGION}" --format='value(status.url)')"

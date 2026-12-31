@@ -160,6 +160,32 @@ def main() -> None:
             assert job_id in ids and c_id in ids
             print("[PASS] GET /api/jobs verified")
 
+            # 8. Password gate enforcement, cookie login, logout, and rate limiting
+            from cloud.auth import reset_rate_limits_for_tests
+
+            reset_rate_limits_for_tests()
+            os.environ["STUDIO_ACCESS_PASSWORD"] = "UnitTest-Pass-42!"
+            try:
+                assert client.get("/api/jobs").status_code == 401
+                assert client.post("/api/jobs", json={"files": [{"name": "input.wav", "size_bytes": 64}]}).status_code == 401
+                h_locked = client.get("/api/health").json()
+                assert h_locked["auth_required"] is True and h_locked["authenticated"] is False
+
+                assert client.post("/api/auth/login", json={"password": "wrong"}).status_code == 401
+                ok_login = client.post("/api/auth/login", json={"password": "UnitTest-Pass-42!"})
+                assert ok_login.status_code == 200
+                assert "aidax_session" in ok_login.cookies
+                assert client.get("/api/jobs").status_code == 200
+                h_unlocked = client.get("/api/health").json()
+                assert h_unlocked["authenticated"] is True and h_unlocked["gpu_ready"] is True
+
+                assert client.post("/api/auth/logout").status_code == 200
+                assert client.get("/api/jobs").status_code == 401
+                print("[PASS] Password gate (401 -> login cookie -> 200 -> logout -> 401) verified")
+            finally:
+                os.environ.pop("STUDIO_ACCESS_PASSWORD", None)
+                reset_rate_limits_for_tests()
+
     print("\nALL CLOUD STUDIO API & WORKER TESTS PASSED.")
 
 
