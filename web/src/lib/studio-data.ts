@@ -148,7 +148,7 @@ export const VOX_AC30_REAL_DEMO = {
   },
 };
 
-// Real logged milestones from EI Job 58034581 (Vox AC30 Normal LSTM-20)
+// Real logged milestones from Vox AC30 Normal LSTM-20 reference run
 export const VOX_AC30_HISTORY: EpochPoint[] = [
   { epoch: 1, train: 2.115, val: 0.1723, lr: 0.0025 },
   { epoch: 3, train: 0.457, val: 0.0629, lr: 0.0025 },

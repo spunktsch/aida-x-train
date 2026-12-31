@@ -3,7 +3,7 @@
   Turnkey Google Cloud Run deployment for AIDA-X Cloud Studio (Windows PowerShell).
 .EXAMPLE
   $env:EI_STUDIO_API_KEY = "ei_..."
-  .\cloud\deploy.ps1 -ProjectId "aida-x-capture" -Region "europe-west3"
+  .\cloud\deploy.ps1 -ProjectId "your-gcp-project" -Region "europe-west3"
 #>
 
 param(

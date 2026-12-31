@@ -3,7 +3,7 @@
 # Works directly inside Google Cloud Shell or any Linux/macOS terminal with gcloud authenticated.
 #
 # Usage:
-#   export PROJECT_ID="aida-x-capture"
+#   export PROJECT_ID="your-gcp-project"
 #   export EI_STUDIO_API_KEY="ei_..."
 #   bash cloud/deploy.sh
 
@@ -19,7 +19,7 @@ PASSWORD_SECRET_NAME="${PASSWORD_SECRET_NAME:-studio-access-password}"
 FIRESTORE_COLLECTION="${FIRESTORE_COLLECTION:-aidax_jobs}"
 
 if [[ -z "${PROJECT_ID}" ]]; then
-  echo "ERROR: Set PROJECT_ID (e.g. export PROJECT_ID=aida-x-capture) before running." >&2
+  echo "ERROR: Set PROJECT_ID (e.g. export PROJECT_ID=your-gcp-project) before running." >&2
   exit 1
 fi
 

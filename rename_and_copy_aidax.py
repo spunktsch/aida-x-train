@@ -26,6 +26,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import sys
@@ -46,16 +47,16 @@ QUALITY_TIERS = (
     "wavenet",
 )
 
-GDRIVE_READY_DIR = Path(r"C:\code\gdrive\Meine Ablage\AIDA DSP\ready")
-
-
 def default_ready_dir() -> Path:
-    """Prefer the local Google Drive AIDA DSP/ready folder when available."""
-    try:
-        if GDRIVE_READY_DIR.parent.exists():
-            return GDRIVE_READY_DIR
-    except OSError:
-        pass
+    """Use AIDA_READY_DIR env var when configured, otherwise local ready/."""
+    env_dir = os.environ.get("AIDA_READY_DIR", "").strip()
+    if env_dir:
+        candidate = Path(env_dir)
+        try:
+            if candidate.parent.exists():
+                return candidate
+        except OSError:
+            pass
     return Path("ready")
 
 

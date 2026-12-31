@@ -88,7 +88,7 @@ flowchart LR
 ```
 
 #### Screen 1: Header & Edge-Impulse-Verbindungsstatus (persistent, kompakt)
-- Schlanke Topbar mit Produktlogo (**AIDA-X Cloud Studio**), Status-Pill für die Edge-Impulse-Verbindung (`Verbunden · Projekt #1203157 · Tesla T4 GPU` oder `Edge Impulse verbinden`) und Zugriff auf die eigene **Job-Historie** (Slide-over Drawer).
+- Schlanke Topbar mit Produktlogo (**AIDA-X Cloud Studio**), Status-Pill für die Edge-Impulse-Verbindung (`Verbunden · Projekt #123456 · Tesla T4 GPU` oder `Edge Impulse verbinden`) und Zugriff auf die eigene **Job-Historie** (Slide-over Drawer).
 - Klick auf `Edge Impulse verbinden` öffnet einen **kompakten 3-Schritt-Onboarding-Drawer**:
   1. Button „Referenzprojekt klonen“ (`https://studio.edgeimpulse.com/public/836188/live`, öffnet neuen Tab).
   2. Kurzhinweis mit Screenshot-Vorschau: *Dashboard → Keys → Add Admin Key*.
@@ -240,7 +240,7 @@ flowchart TB
     "bestValEsr": 0.014393,
     "bestValSnrDb": 18.42,
     "currentLr": 0.000625,
-    "eiJobId": 58034581,
+    "eiJobId": 10000000,
     "phaseDurationsSec": { "prepare": 21, "upload": 296, "features": 166 }
   },
   "history": [
