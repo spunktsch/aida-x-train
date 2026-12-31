@@ -1,0 +1,16 @@
+services:
+  studio:
+    build:
+      context: ..
+      dockerfile: cloud/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      EI_STUDIO_API_KEY: "${EI_STUDIO_API_KEY:-}"
+      CLOUD_DRY_RUN: "${CLOUD_DRY_RUN:-0}"
+      CLOUD_DATA_DIR: "/data/cloud_jobs"
+    volumes:
+      - studio_data:/data/cloud_jobs
+
+volumes:
+  studio_data:
