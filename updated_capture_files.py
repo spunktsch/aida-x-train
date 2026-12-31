@@ -584,6 +584,13 @@ def build_v1_config(plan: SessionPlan, samplerate: int, preset_name: str) -> Tup
     # 500 ms segment length scaled to samplerate (24000 @ 48 kHz, 22050 @ 44.1 kHz)
     training_cfg["segment_length"] = int(round(samplerate * 0.5))
 
+    # Single-target snapshots have ~5x fewer segments than multi-gain parametric
+    # datasets; using batch_size=16 gives 4x more optimizer steps per epoch so
+    # snapshots (especially short 2-3 min captures) converge cleanly.
+    if n_params == 0 and str(model_cfg.get("model", "")).lower() == "simplernn":
+        training_cfg["batch_size"] = min(int(training_cfg.get("batch_size", 16)), 16)
+        training_cfg["learning_rate"] = max(float(training_cfg.get("learning_rate", 0.0025)), 0.0025)
+
     params_cfg: Dict[str, Any] = {
         "n": n_params,
         "datasets": copy.deepcopy(plan.datasets),
