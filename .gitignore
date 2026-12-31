@@ -23,6 +23,7 @@ __pycache__
 .recordings/
 recordings/
 *.wav
+!web/public/demo/*.wav
 *.npy
 runs/
 ready/
@@ -33,3 +34,22 @@ configs/auto/
 venv/
 .DS_Store
 .pytest_cache/
+
+# Local agent, skills, and impeccable directories
+.agent/
+.agents/
+agents/
+.skills/
+skills/
+.impeccable/
+impeccable/
+
+# Node.js, npm, and Next.js build outputs
+node_modules/
+.npm/
+npm-debug.log*
+.next/
+out/
+*.tsbuildinfo
+
+
