@@ -22,6 +22,7 @@ SPDX-License-Identifier: MIT
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 from pathlib import Path
@@ -488,7 +489,13 @@ def target_level_dbfs(model_config: Dict[str, Any]) -> Optional[float]:
 def compute_linear_gain(train_targets: List[np.ndarray], level_dbfs: float) -> float:
     """Gain that brings the training targets to `level_dbfs` RMS."""
     count = sum(t.size for t in train_targets)
-    energy = sum(float(np.sum(t.astype(np.float64) ** 2)) for t in train_targets)
+    energy = 0.0
+    chunk_size = 1_000_000
+    for t in train_targets:
+        flat = t.ravel()
+        for offset in range(0, flat.size, chunk_size):
+            chunk = flat[offset : offset + chunk_size].astype(np.float64)
+            energy += float(np.dot(chunk, chunk))
     if count == 0 or energy == 0.0:
         raise PrepareError("the training target is silent; cannot set its level")
     rms = float(np.sqrt(energy / count))
@@ -537,6 +544,10 @@ def run(experiment, force: bool = False) -> Dict[str, Any]:
     # model never saw, which under high gain can be a whole decaying note.
     pieces: Dict[str, List[int]] = {name: [] for name in SPLITS}
 
+    cached_input_path: Optional[Path] = None
+    cached_input_signal: Optional[np.ndarray] = None
+    cached_input_rate: int = samplerate
+
     for index, entry in enumerate(config.params.datasets):
         input_path, target_path = Path(entry.input), Path(entry.target)
         for path in (input_path, target_path):
@@ -544,7 +555,17 @@ def run(experiment, force: bool = False) -> Dict[str, Any]:
                 raise PrepareError(f"params.datasets[{index}]: {path} not found")
 
         LOGGER.info("[%d/%d] %s", index + 1, len(config.params.datasets), target_path.name)
-        input_signal, original_rate = _load_audio(input_path, samplerate)
+        resolved_input = input_path.resolve()
+        if cached_input_path == resolved_input and cached_input_signal is not None:
+            input_signal = cached_input_signal
+            original_rate = cached_input_rate
+        else:
+            cached_input_signal = None
+            input_signal, original_rate = _load_audio(input_path, samplerate)
+            cached_input_path = resolved_input
+            cached_input_signal = input_signal
+            cached_input_rate = original_rate
+
         target_signal, _ = _load_audio(target_path, samplerate)
 
         blip_region: Optional[Tuple[int, int]] = None
@@ -564,12 +585,12 @@ def run(experiment, force: bool = False) -> Dict[str, Any]:
             )
 
         length = min(len(input_signal), len(target_signal))
-        input_signal, target_signal = input_signal[:length], target_signal[:length]
+        inp_view, tgt_view = input_signal[:length], target_signal[:length]
 
         if normalize:
-            peak = float(np.max(np.abs(input_signal))) or 1.0
-            input_signal = input_signal / peak
-            target_signal = target_signal / peak
+            peak = float(np.max(np.abs(inp_view))) or 1.0
+            inp_view = inp_view / peak
+            tgt_view = tgt_view / peak
 
         if config.params.csv:
             regions = _regions_from_csv(
@@ -580,8 +601,8 @@ def run(experiment, force: bool = False) -> Dict[str, Any]:
 
         for split in SPLITS:
             for start, end in regions[split]:
-                x = input_signal[start:end]
-                y = target_signal[start:end]
+                x = inp_view[start:end]
+                y = tgt_view[start:end]
                 if x.size == 0:
                     continue
 
@@ -592,8 +613,17 @@ def run(experiment, force: bool = False) -> Dict[str, Any]:
                     channels.append(np.full_like(x, float(entry.params[name])))
 
                 columns[split].append(np.stack(channels, axis=-1))
-                targets[split].append(y[:, None])
+                # Copy the target slice so the full target_signal buffer can be
+                # reclaimed immediately after this iteration instead of staying
+                # pinned in memory by a NumPy view.
+                targets[split].append(np.array(y[:, None], dtype=np.float32, copy=True))
                 pieces[split].append(int(x.size))
+
+        del target_signal, inp_view, tgt_view
+        gc.collect()
+
+    cached_input_signal = None
+    gc.collect()
 
     # Training targets are levelled to a fixed RMS (-18 dBFS).
     # Spectral and squared-error losses are not scale invariant, so without this
@@ -632,18 +662,26 @@ def run(experiment, force: bool = False) -> Dict[str, Any]:
             continue
 
         x = np.concatenate(columns[split], axis=0)
-        y = np.concatenate(targets[split], axis=0)
+        columns[split].clear()
         np.save(experiment.dataset_dir / f"x_{split}.npy", x)
-        np.save(experiment.dataset_dir / f"y_{split}.npy", y)
+        num_samples = len(x)
+        del x
+        gc.collect()
 
-        seconds = len(x) / samplerate
-        summary["splits"][split] = len(x)
+        y = np.concatenate(targets[split], axis=0)
+        targets[split].clear()
+        np.save(experiment.dataset_dir / f"y_{split}.npy", y)
+        del y
+        gc.collect()
+
+        seconds = num_samples / samplerate
+        summary["splits"][split] = num_samples
         summary["pieces"][split] = pieces[split]
         shortest = min(pieces[split]) / samplerate
         LOGGER.info(
             "  %-5s %9d samples (%6.1f s) in %d piece(s), shortest %.2f s",
             split,
-            len(x),
+            num_samples,
             seconds,
             len(pieces[split]),
             shortest,

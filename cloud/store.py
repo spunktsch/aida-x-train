@@ -18,6 +18,42 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _max_restart_retries() -> int:
+    try:
+        return max(0, int(os.environ.get("CLOUD_MAX_RESTART_RETRIES", "2")))
+    except ValueError:
+        return 2
+
+
+def _recover_interrupted_doc(doc: Dict[str, Any], now: str, max_restarts: int) -> bool:
+    """Apply crash-recovery transition to a job left in 'running' state.
+
+    Returns True if the job was re-queued, or False if it exceeded the restart
+    limit and was transitioned to 'failed' to break OOM/crash loops.
+    """
+    restarts = int(doc.get("restart_count", 0)) + 1
+    doc["restart_count"] = restarts
+    doc["updated_at"] = now
+    logs = doc.setdefault("logs", [])
+    if restarts > max_restarts:
+        err = (
+            f"Job interrupted by {restarts} server restarts (likely out of memory). "
+            "Increase Cloud Run memory or reduce dataset size and retry."
+        )
+        doc["status"] = "failed"
+        doc["phase"] = "failed"
+        doc["error"] = err
+        logs.append(f"[ERROR] {err}")
+        return False
+
+    doc["status"] = "queued"
+    doc["phase"] = "queued"
+    logs.append(
+        f"[INFO] Server restarted — resuming job automatically (retry {restarts}/{max_restarts})."
+    )
+    return True
+
+
 def _new_job_doc(job_id: str, initial_payload: Dict[str, Any]) -> Dict[str, Any]:
     now = _now_iso()
     return {
@@ -27,6 +63,7 @@ def _new_job_doc(job_id: str, initial_payload: Dict[str, Any]) -> Dict[str, Any]
         "created_at": now,
         "updated_at": now,
         "cancel_requested": False,
+        "restart_count": 0,
         "files": [],
         "config": {},
         "progress": {
@@ -149,23 +186,23 @@ class JobStore:
             queued = conn.execute("SELECT COUNT(*) FROM jobs WHERE status = 'queued'").fetchone()[0]
             return {"running": int(running), "queued": int(queued)}
 
-    def requeue_interrupted_jobs(self) -> int:
-        """Reset any jobs left in 'running' state after a server restart back to 'queued'."""
+    def requeue_interrupted_jobs(self, max_restarts: Optional[int] = None) -> int:
+        """Reset jobs left in 'running' state after a restart back to 'queued',
+        or mark them 'failed' once max_restarts is exceeded."""
+        limit = _max_restart_retries() if max_restarts is None else max(0, int(max_restarts))
         with self._lock, self._connect() as conn:
             rows = conn.execute("SELECT job_id, payload_json FROM jobs WHERE status = 'running'").fetchall()
             now = _now_iso()
+            requeued = 0
             for row in rows:
                 doc = json.loads(row["payload_json"])
-                doc["status"] = "queued"
-                doc["phase"] = "queued"
-                doc["updated_at"] = now
-                logs = doc.setdefault("logs", [])
-                logs.append("[INFO] Server restarted — resuming job automatically.")
+                if _recover_interrupted_doc(doc, now, limit):
+                    requeued += 1
                 conn.execute(
-                    "UPDATE jobs SET status = 'queued', phase = 'queued', updated_at = ?, payload_json = ? WHERE job_id = ?",
-                    (now, json.dumps(doc), row["job_id"]),
+                    "UPDATE jobs SET status = ?, phase = ?, updated_at = ?, payload_json = ? WHERE job_id = ?",
+                    (doc["status"], doc["phase"], now, json.dumps(doc), row["job_id"]),
                 )
-            return len(rows)
+            return requeued
 
 
 class FirestoreJobStore:
@@ -233,20 +270,17 @@ class FirestoreJobStore:
         queued = sum(1 for _ in self._col.where("status", "==", "queued").stream())
         return {"running": running, "queued": queued}
 
-    def requeue_interrupted_jobs(self) -> int:
+    def requeue_interrupted_jobs(self, max_restarts: Optional[int] = None) -> int:
+        limit = _max_restart_retries() if max_restarts is None else max(0, int(max_restarts))
         snaps = list(self._col.where("status", "==", "running").stream())
         now = _now_iso()
-        count = 0
+        requeued = 0
         for snap in snaps:
             doc = snap.to_dict() or {}
-            doc["status"] = "queued"
-            doc["phase"] = "queued"
-            doc["updated_at"] = now
-            logs = doc.setdefault("logs", [])
-            logs.append("[INFO] Server restarted — resuming job automatically.")
+            if _recover_interrupted_doc(doc, now, limit):
+                requeued += 1
             snap.reference.set(doc)
-            count += 1
-        return count
+        return requeued
 
 
 def build_store(default_db_path: Path) -> Tuple[Any, str]:

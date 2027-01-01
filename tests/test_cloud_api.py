@@ -186,6 +186,35 @@ def main() -> None:
                 os.environ.pop("STUDIO_ACCESS_PASSWORD", None)
                 reset_rate_limits_for_tests()
 
+            # 9. Restart retry limit breaks OOM/crash loops
+            from cloud.store import JobStore
+
+            retry_store = JobStore(Path(tmp) / "retry_test.db")
+            retry_store.create_job("oom-job", {})
+            for expected_attempt in (1, 2):
+                retry_store.update_job(
+                    "oom-job",
+                    lambda d: (d.__setitem__("status", "running"), d.__setitem__("phase", "prepare")),
+                )
+                assert retry_store.requeue_interrupted_jobs(max_restarts=2) == 1
+                doc = retry_store.get_job("oom-job")
+                assert doc is not None
+                assert doc["status"] == "queued"
+                assert doc["restart_count"] == expected_attempt
+
+            # 3rd crash must fail instead of looping forever
+            retry_store.update_job(
+                "oom-job",
+                lambda d: (d.__setitem__("status", "running"), d.__setitem__("phase", "prepare")),
+            )
+            assert retry_store.requeue_interrupted_jobs(max_restarts=2) == 0
+            doc = retry_store.get_job("oom-job")
+            assert doc is not None
+            assert doc["status"] == "failed"
+            assert doc["restart_count"] == 3
+            assert "server restarts" in (doc.get("error") or "")
+            print("[PASS] Restart retry limit (2 retries -> fail on 3rd crash) verified")
+
     print("\nALL CLOUD STUDIO API & WORKER TESTS PASSED.")
 
 

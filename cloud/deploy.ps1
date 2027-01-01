@@ -147,8 +147,8 @@ gcloud run deploy $ServiceName `
     --image=$Image `
     --region=$Region `
     --service-account=$SaEmail `
-    --memory=2Gi `
-    --cpu=1 `
+    --memory=4Gi `
+    --cpu=2 `
     --timeout=3600 `
     --min-instances=0 `
     --max-instances=1 `

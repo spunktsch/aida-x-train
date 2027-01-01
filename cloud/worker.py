@@ -572,6 +572,11 @@ class TrainingWorker:
         finally:
             with self._active_proc_lock:
                 self._active_job_id = None
+            # In GCS mode (Cloud Run), /tmp is an in-memory tmpfs backed by RAM.
+            # Delete materialized uploads and temp experiment files immediately
+            # after each job finishes so completed jobs don't accumulate in RAM.
+            if getattr(self.storage, "mode", "local") == "gcs":
+                shutil.rmtree(self.work_root / job_id, ignore_errors=True)
             # Clean raw uploads older than 24h in background
             try:
                 self.storage.cleanup_expired_uploads(max_age_hours=24.0)
