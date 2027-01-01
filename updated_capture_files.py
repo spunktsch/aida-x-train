@@ -257,53 +257,244 @@ def resolve_model_preset(name: str) -> str:
     return key
 
 
+def _parse_numeric_token(raw: str) -> Optional[Tuple[str, float]]:
+    """Parse a numeric token supporting '.', ',', 'p', or '_' decimal separators."""
+    s = raw.strip()
+    if not s:
+        return None
+    normalized = s.replace(",", ".").replace("p", ".").replace("P", ".")
+    if "_" in normalized and "." not in normalized:
+        parts = normalized.split("_")
+        if len(parts) == 2 and parts[0].lstrip("+-").isdigit() and parts[1].isdigit():
+            normalized = f"{parts[0]}.{parts[1]}"
+    try:
+        return normalized, float(normalized)
+    except ValueError:
+        return None
+
+
 def extract_gain_param(filename: str) -> Optional[float]:
-    """Extract an explicit GAIN value from legacy filename conventions."""
-    upper = filename.upper()
-    # Format 1: _GAIN_4.5_ or -GAIN-4.5
-    m = re.search(r"(?:^|[-_])GAIN[-_]?([-+]?[0-9]+(?:\.[0-9]+)?)(?:[-_.]|$)", upper)
+    """Extract an explicit parameter value (GAIN/DRIVE/OD/g...) from filename conventions."""
+    parsed = _extract_explicit_param_token(filename)
+    return parsed[1] if parsed is not None else None
+
+
+def _extract_explicit_param_token(filename: str) -> Optional[Tuple[str, float]]:
+    """Return (normalized_token_str, float_value) for explicit parameter naming conventions."""
+    stem = Path(filename).stem
+    num_pat = r"([-+]?[0-9]+(?:[.,pP_][0-9]+)?)"
+
+    # Format 1: _GAIN_4.5_, -DRIVE-4,5, _OD_4p5, _KNOB_4_5, _LEVEL_5, _TONE_3
+    m = re.search(
+        rf"(?:^|[-_\s])(?:GAIN|DRIVE|OD|DIST|LEVEL|TONE|KNOB|PARAM)[-_\s]?{num_pat}(?:[-_\s.]|$)",
+        stem,
+        flags=re.IGNORECASE,
+    )
     if m:
-        return float(m.group(1))
+        return _parse_numeric_token(m.group(1))
 
-    stem = Path(filename).stem.lower()
-    # Format 2: g2.wav, g4.5.wav, g10.wav
-    m2 = re.match(r"^g([-+]?[0-9]+(?:\.[0-9]+)?)$", stem)
+    # Format 2: g2.wav, g4.5.wav, g4,5.wav, g4p5.wav, g10.wav
+    m2 = re.match(rf"^[gp]{num_pat}$", stem, flags=re.IGNORECASE)
     if m2:
-        return float(m2.group(1))
+        return _parse_numeric_token(m2.group(1))
 
-    # Format 3: *_g4.5.wav or *-g4.5.wav
-    m3 = re.search(r"(?:^|[-_])g([-+]?[0-9]+(?:\.[0-9]+)?)(?:[-_]|$)", stem)
+    # Format 3: *_g4.5.wav, *-g45.wav, *_g4_5_cab.wav
+    m3 = re.search(rf"(?:^|[-_\s])g{num_pat}(?:[-_\s]|$)", stem, flags=re.IGNORECASE)
     if m3:
-        return float(m3.group(1))
+        return _parse_numeric_token(m3.group(1))
 
     return None
+
+
+def _spacing_cv(values: Sequence[float]) -> float:
+    """Coefficient of variation of consecutive gaps in a sorted sequence."""
+    ordered = sorted(values)
+    diffs = [ordered[i + 1] - ordered[i] for i in range(len(ordered) - 1)]
+    if not diffs:
+        return 0.0
+    mean = sum(diffs) / len(diffs)
+    if mean <= 0.0:
+        return float("inf")
+    var = sum((d - mean) ** 2 for d in diffs) / len(diffs)
+    return (var ** 0.5) / mean
+
+
+def _resolve_implicit_decimals(
+    entries: Sequence[Tuple[Path, str, float]]
+) -> List[Tuple[Path, float]]:
+    """Resolve omitted decimal points in integer knob series such as:
+      - 12, 135, 15, 165, 18  -> 12.0, 13.5, 15.0, 16.5, 18.0
+      - 3, 45, 6, 75, 9       -> 3.0, 4.5, 6.0, 7.5, 9.0
+      - 0, 25, 5, 75, 10      -> 0.0, 2.5, 5.0, 7.5, 10.0
+
+    Leaves normal integer progressions (e.g. 2, 4, 6, 8, 10 or 0, 25, 50, 75, 100)
+    untouched.
+    """
+    raw_result = [(p, v) for p, _, v in entries]
+    if len(entries) < 3:
+        return raw_result
+
+    raw_vals = [v for _, _, v in entries]
+    raw_cv = _spacing_cv(raw_vals)
+    if raw_cv <= 0.15:
+        return raw_result
+
+    # Minimum integer-part digit length among non-zero tokens.
+    int_lens = []
+    for _, tok, val in entries:
+        int_part = tok.split(".", 1)[0].lstrip("+-0") or "0"
+        if abs(val) > 0:
+            int_lens.append(len(int_part))
+    if not int_lens:
+        return raw_result
+    min_len = min(int_lens)
+
+    best_vals = raw_vals
+    best_cv = raw_cv
+
+    for divisor in (10.0, 100.0):
+        extra_digits = 1 if divisor == 10.0 else 2
+        candidate: List[float] = []
+        changed = False
+        for _, tok, val in entries:
+            if tok.isdigit():
+                stripped = tok.lstrip("0") or "0"
+                if (
+                    len(stripped) == min_len + extra_digits
+                    and not stripped.endswith("0")
+                ):
+                    candidate.append(val / divisor)
+                    changed = True
+                    continue
+            candidate.append(val)
+
+        if not changed or len(set(candidate)) != len(candidate):
+            continue
+
+        cand_cv = _spacing_cv(candidate)
+        if cand_cv < best_cv * 0.5:
+            best_vals = candidate
+            best_cv = cand_cv
+
+    return [(p, v) for (p, _, _), v in zip(entries, best_vals)]
 
 
 def _extract_shared_suffix_numbers(target_files: Sequence[Path]) -> Optional[List[Tuple[Path, float]]]:
     """
     Detect numeric suffix series when multiple target WAVs share a prefix, e.g.:
       tw40-brit-hot-2.wav, tw40-brit-hot-4.wav, tw40-brit-hot-10.wav
-      JCM900-SLX-cabmdi-12.wav, JCM900-SLX-cabmdi-15.wav
+      JCM900-SLX-cabmdi-12.wav, JCM900-SLX-cabmdi-135.wav, JCM900-SLX-cabmdi-15.wav
     """
     if len(target_files) < 2:
         return None
 
-    parsed: List[Tuple[str, Path, float]] = []
+    parsed: List[Tuple[str, Path, str, float]] = []
     for path in target_files:
-        m = re.match(r"^(.*[-_])([-+]?[0-9]+(?:\.[0-9]+)?)$", path.stem)
+        m = re.match(r"^(.*[-_\s])([-+]?[0-9]+(?:[.,pP][0-9]+)?)$", path.stem)
         if not m:
             return None
-        parsed.append((m.group(1).lower(), path, float(m.group(2))))
+        tok_val = _parse_numeric_token(m.group(2))
+        if tok_val is None:
+            return None
+        parsed.append((m.group(1).lower(), path, tok_val[0], tok_val[1]))
 
-    prefixes = {prefix for prefix, _, _ in parsed}
+    prefixes = {prefix for prefix, _, _, _ in parsed}
     if len(prefixes) != 1:
         return None
 
-    values = [val for _, _, val in parsed]
-    if len(set(values)) < 2:
+    resolved = _resolve_implicit_decimals([(p, tok, val) for _, p, tok, val in parsed])
+    if len({val for _, val in resolved}) < 2:
+        return None
+    return resolved
+
+
+_NON_PARAM_NUMBERS = {"44100", "48000", "88200", "96000", "192000"}
+
+
+def _extract_varying_number_series(target_files: Sequence[Path]) -> Optional[List[Tuple[Path, float]]]:
+    """Fallback for inconsistent naming across targets in the same folder.
+
+    Extracts numeric tokens from each filename, discards numbers that stay
+    constant across all files (e.g. amp model numbers like '900' in JCM900 or
+    '40' in tw40) as well as sample-rate / bit-depth tokens, and uses the
+    remaining varying numeric value per file.
+    """
+    if len(target_files) < 2:
         return None
 
-    return [(path, val) for _, path, val in parsed]
+    per_file_tokens: List[List[Tuple[str, float]]] = []
+    for path in target_files:
+        # Remove common bit-depth / samplerate suffixes like 24bit, _48k, 48khz
+        cleaned = re.sub(
+            r"(?:^|[^A-Za-z0-9])\d+\s*(?:bit|khz|hz|k)(?=$|[^A-Za-z0-9])",
+            " ",
+            path.stem,
+            flags=re.IGNORECASE,
+        )
+        matches = re.findall(r"(?<![A-Za-z0-9])([0-9]+(?:[.,pP][0-9]+)?)(?![A-Za-z0-9])", cleaned)
+        if not matches:
+            # Also allow numbers attached to letters/delimiters (e.g. gain12, cab135)
+            matches = re.findall(r"([0-9]+(?:[.,pP][0-9]+)?)", cleaned)
+        toks: List[Tuple[str, float]] = []
+        for raw in matches:
+            parsed = _parse_numeric_token(raw)
+            if parsed is not None and parsed[0] not in _NON_PARAM_NUMBERS:
+                toks.append(parsed)
+        if not toks:
+            return None
+        per_file_tokens.append(toks)
+
+    # Identify numeric values that appear identically in every single file (amp model numbers etc.)
+    shared_vals = set.intersection(*({v for _, v in toks} for toks in per_file_tokens))
+
+    chosen: List[Tuple[Path, str, float]] = []
+    for path, toks in zip(target_files, per_file_tokens):
+        varying = [(tok, v) for tok, v in toks if v not in shared_vals]
+        if not varying:
+            return None
+        # Prefer the last varying numeric token (most commonly the knob setting)
+        tok, v = varying[-1]
+        chosen.append((path, tok, v))
+
+    resolved = _resolve_implicit_decimals(chosen)
+    if len({val for _, val in resolved}) < 2:
+        return None
+    return resolved
+
+
+def extract_parametric_targets(target_files: Sequence[Path]) -> Optional[List[Tuple[Path, float]]]:
+    """Extract and sort (target_path, raw_param_value) pairs for parametric folders.
+
+    Tries in order:
+      1. Explicit parameter keywords (GAIN, DRIVE, OD, g4.5, g45, ...)
+      2. Shared prefix + numeric suffix (JCM900-SLX-cabmdi-12/135/15/165/18)
+      3. Varying numeric tokens with inconsistent prefixes/suffixes
+    """
+    if len(target_files) < 2:
+        return None
+
+    # 1. Explicit gain/drive/knob tokens
+    explicit_entries: List[Tuple[Path, str, float]] = []
+    for path in target_files:
+        tok_val = _extract_explicit_param_token(path.name)
+        if tok_val is not None:
+            explicit_entries.append((path, tok_val[0], tok_val[1]))
+    if len(explicit_entries) == len(target_files):
+        resolved = _resolve_implicit_decimals(explicit_entries)
+        if len({v for _, v in resolved}) >= 2:
+            return sorted(resolved, key=lambda x: (x[1], x[0].name.lower()))
+
+    # 2. Shared prefix + numeric suffix
+    suffix_pairs = _extract_shared_suffix_numbers(target_files)
+    if suffix_pairs is not None:
+        return sorted(suffix_pairs, key=lambda x: (x[1], x[0].name.lower()))
+
+    # 3. Varying numeric tokens across differently named files
+    varying_pairs = _extract_varying_number_series(target_files)
+    if varying_pairs is not None:
+        return sorted(varying_pairs, key=lambda x: (x[1], x[0].name.lower()))
+
+    return None
 
 
 def normalize_parameters(raw_values: Sequence[float]) -> List[float]:
@@ -413,11 +604,6 @@ def parse_session(
     param_name = str(raw_meta.get("param_name") or "gain").strip().lower() or "gain"
 
     # Extract parameter values for multi-target sessions
-    explicit_pairs: List[Tuple[Path, Optional[float]]] = [
-        (p, extract_gain_param(p.name)) for p in target_wavs
-    ]
-    explicit_vals = [val for _, val in explicit_pairs if val is not None]
-
     datasets: List[Dict[str, Any]] = []
     if len(target_wavs) == 1:
         model_type = "snapshot"
@@ -425,21 +611,10 @@ def parse_session(
             "input": _rel_posix(input_wav, workspace_root),
             "target": _rel_posix(target_wavs[0], workspace_root),
         })
-    elif len(explicit_vals) == len(target_wavs) and len(set(explicit_vals)) >= 2:
-        model_type = "parametric"
-        sorted_pairs = sorted(explicit_pairs, key=lambda x: float(x[1]))  # type: ignore[arg-type]
-        norm_vals = normalize_parameters([float(v) for _, v in sorted_pairs])  # type: ignore[arg-type]
-        for (target_path, _), norm in zip(sorted_pairs, norm_vals):
-            datasets.append({
-                "input": _rel_posix(input_wav, workspace_root),
-                "target": _rel_posix(target_path, workspace_root),
-                "params": {param_name: norm},
-            })
     else:
-        suffix_pairs = _extract_shared_suffix_numbers(target_wavs)
-        if suffix_pairs is not None:
+        sorted_pairs = extract_parametric_targets(target_wavs)
+        if sorted_pairs is not None:
             model_type = "parametric"
-            sorted_pairs = sorted(suffix_pairs, key=lambda x: x[1])
             norm_vals = normalize_parameters([v for _, v in sorted_pairs])
             for (target_path, _), norm in zip(sorted_pairs, norm_vals):
                 datasets.append({
