@@ -119,33 +119,47 @@ class PreEmphasis(nn.Module):
         super().__init__()
         from auraloss.perceptual import FIRFilter
 
-        # nn.ModuleList so .to(device) propagates to filter weights.
-        self.filters = nn.ModuleList()
         fs = samplerate
+        raw_filters = []
         if filter_type == "hp":
             a1 = (5.9659e3 * 2 * 3.1416) / fs
-            self.filters.append(FIRFilter(filter_type="hp", coef=a1, fs=fs, ntaps=3))
+            raw_filters.append(FIRFilter(filter_type="hp", coef=a1, fs=fs, ntaps=3))
         elif filter_type == "fd":
             a1 = (5.9659e3 * 2 * 3.1416) / fs
-            self.filters.append(FIRFilter(filter_type="fd", coef=a1, fs=fs, ntaps=3))
+            raw_filters.append(FIRFilter(filter_type="fd", coef=a1, fs=fs, ntaps=3))
         elif filter_type == "aw":
-            self.filters.append(FIRFilter(filter_type="aw", coef=None, fs=fs, ntaps=101))
+            raw_filters.append(FIRFilter(filter_type="aw", coef=None, fs=fs, ntaps=101))
         elif filter_type == "awlp":
             # [Wright & Välimäki, 2019] A-weighting + low-pass
-            self.filters.append(FIRFilter(filter_type="aw", coef=None, fs=fs, ntaps=101))
+            raw_filters.append(FIRFilter(filter_type="aw", coef=None, fs=fs, ntaps=101))
             a1 = (5.9659e3 * 2 * 3.1416) / fs
-            self.filters.append(FIRFilter(filter_type="hp", coef=-a1, fs=fs, ntaps=3))
+            raw_filters.append(FIRFilter(filter_type="hp", coef=-a1, fs=fs, ntaps=3))
         else:
             raise ValueError(f"unknown pre-emphasis filter type: {filter_type!r}")
 
+        # Extract FIR kernels as contiguous float32 buffers rather than calling
+        # auraloss.FIRFilter.forward() directly (which triggers cuDNN
+        # CUDA_ERROR_ILLEGAL_ADDRESS on long 1D sequences with ntaps=101 on
+        # newer PyTorch/CUDA builds such as Google Colab).
+        self._num_filters = len(raw_filters)
+        self._paddings = []
+        for idx, f in enumerate(raw_filters):
+            w = f.fir.weight.detach().to(dtype=torch.float32).clone().contiguous()
+            self.register_buffer(f"kernel_{idx}", w)
+            self._paddings.append(int(f.ntaps) // 2)
+
     def forward(self, output: torch.Tensor, target: torch.Tensor):
-        # (seq, batch, ch) -> (batch, ch, seq) for auraloss, then back.
-        # Make tensors contiguous before F.conv1d (auraloss.FIRFilter) to avoid
-        # CUDA illegal memory access issues on newer PyTorch/CUDA builds.
+        # (seq, batch, ch) -> (batch, ch, seq), apply FIR cascade without cuDNN
+        # (avoids cuDNN 1D conv illegal memory access on large ntaps/lengths),
+        # then permute back to (seq, batch, ch).
         o = output.permute(1, 2, 0).contiguous()
         t = target.permute(1, 2, 0).contiguous()
-        for f in self.filters:
-            o, t = f(o, t)
+        with torch.backends.cudnn.flags(enabled=False):
+            for idx in range(self._num_filters):
+                w = getattr(self, f"kernel_{idx}").to(device=o.device, dtype=o.dtype)
+                pad = self._paddings[idx]
+                o = torch.nn.functional.conv1d(o, w, padding=pad)
+                t = torch.nn.functional.conv1d(t, w, padding=pad)
         return o.permute(2, 0, 1).contiguous(), t.permute(2, 0, 1).contiguous()
 
 
